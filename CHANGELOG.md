@@ -8,7 +8,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- `codex` agent adapter: runs `codex exec --json` per job, extracts final text, token usage and failures from `item.completed` / `turn.completed` events, and renders codex transcripts in `pi-tick show` (including `--tail`). Model ids may carry an `#effort` suffix, passed as `model_reasoning_effort`; a gateway segment in `gateway/provider/model` ids is dropped.
+- Fork: `codex` and `opencode` adapters with unattended prompt context and readable transcripts. Codex model ids support an `#effort` suffix and the fork's gateway prefix convention.
+- `pi-tick doctor [id] [--fix] [--json]` finds enabled jobs that silently stopped firing: a missing, unloaded or changed launchd/cron entry, a baked node, CLI, pi, `cwd` or `--on-complete` path that no longer exists (e.g. after an nvm or mise node upgrade), a missed expected fire, or a failing last run. `--fix` re-registers the repairable ones with freshly resolved paths. Also `/tick doctor` (#61).
+- `pi-tick list` shows `stale` or `overdue` for enabled jobs doctor would flag.
+- On `session_start`, the extension shows one notice when tick jobs need attention.
+- `enable` records what it registered (`registration` in `jobs.json`), and both backends gain a read-only `status(id)`.
+
+### Docs
+- README brought up to date with 0.2.x: agent adapters, `kill`, `show --run-id`, `add` runtime-limit/`--agent`/`--on-complete` flags, `tick_create` runtime args, run `reason` values, token-limit failures on pi 1.1+, log rotation, test count.
+
+## [0.2.1] - 2026-11-22
+
+### Changed
+- Tested against pi 1.6: `@earendil-works/pi-coding-agent` and `@earendil-works/pi-ai` are now dev dependencies at `^1.6.0` (the lockfile had pinned pi 0.79.5), so tests and Renovate track current pi.
+- With pi 1.1 or later, a run whose reply is cut off at the model's output token limit is recorded as failed: `pi -p` now exits 1 there and pi's warning becomes the run error. Earlier pi versions exited 0 and the run was recorded as a success.
+- `pi-tick run --manual` prints a notice on stderr when it is still waiting for an `--on-complete` callback after a second, instead of looking hung for up to 30s.
+
+### Fixed
+- `pi-tick add --on-complete` rejects a path that does not exist, is not a file, or is not executable, instead of only failing later in `logs/<id>.callback.log`.
+
+### Docs
+- README: a prompt starting with `--` needs the `--prompt='--foo'` form.
+
+## [0.2.0] - 2026-11-22
+
+### Added
+- `pi-tick add --agent command`: run the prompt as a `/bin/sh` command line with no model; exit code decides success and the last stdout line is the summary. CLI-only, not exposed to `tick_create`.
+- `pi-tick add --on-complete <abs path>`: run an executable after each run with the run record on stdin. Starts after the run is recorded and inactive, 30s limit, output in `logs/<id>.callback.log` (pruned with the other job logs). CLI-only.
+- `scripts/install.mjs` (`npm run install:cli`): install the CLI from a source checkout without opening a pi session.
+
+### Changed
+- Jobs run with `PWD` set to the job's cwd.
+- Internal: pi invocation (argv plan and RPC/JSON event lifecycle) moved from `runner.mjs` into an agent adapter, `bin/agents/pi.mjs`, behind `agentAdapter()` in `bin/agents/index.mjs`. No behaviour change. Adapter layout adapted from the [samwei12/pi-tick](https://github.com/samwei12/pi-tick) fork (MIT).
+
+### Fixed
+- Slash-command (RPC) jobs: `agent_end` with `willRetry` no longer closes pi's stdin, so pi's own retry can finish the run.
+- A run whose last assistant message stopped with `aborted` or `toolUse` is now recorded as `model_error` (only `error` was before), when pi exits 0.
+- `lastRun.finalTextPreview` now always reflects the last assistant message; a final message with no text no longer shows an earlier message's text.
+- Prompts starting with `-` or `@` (e.g. `-x foo`, `--help`, `@file`) are now delivered to pi as the message instead of being parsed as options or file arguments (#41).
 
 ## [0.1.6] - 2026-11-12
 

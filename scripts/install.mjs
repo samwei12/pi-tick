@@ -1,11 +1,18 @@
 #!/usr/bin/env node
+// scripts/install.mjs — install the pi-tick CLI from a source checkout
+// without opening a pi session: sync the bundled CLI to its stable path
+// (as session_start does) and symlink it as ~/.local/bin/pi-tick
+// (override the directory with PI_TICK_BIN_DIR).
+//
+// Refuses while a job is running (the sync would replace its modules
+// mid-run) and never replaces a regular file at the link path.
 import { mkdirSync, lstatSync, symlinkSync, unlinkSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { dataDir, stableCliPath } from "../extensions/tick/bin/paths.mjs";
-import { getActiveRun } from "../extensions/tick/bin/run-registry.mjs";
+import { stableCliPath } from "../extensions/tick/bin/paths.mjs";
+import { getActiveRun, activeRunsDir } from "../extensions/tick/bin/run-registry.mjs";
 
-const active = join(dataDir(), "active");
+const active = activeRunsDir();
 let entries = [];
 try { entries = readdirSync(active); } catch (err) { if (err.code !== "ENOENT") throw err; }
 for (const file of entries) {

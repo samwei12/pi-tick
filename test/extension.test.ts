@@ -242,6 +242,30 @@ test("extension: tick_create for interval persists the job to the catalog", asyn
   });
 });
 
+test("extension: tick_create selects model agents and keeps command jobs and hooks CLI-only", async () => {
+  await withCatalog([], async (_env, dataDir) => {
+    const ext = await loadExtension();
+    const fake = makeFakePi();
+    ext.default(fake as any);
+    const tool = fake.tools.get("tick_create")! as any;
+    assert.deepEqual(tool.parameters?.properties?.agent?.enum, ["pi", "opencode", "codex"]);
+    assert.equal(tool.parameters?.properties?.onComplete, undefined, "tick_create schema has no onComplete");
+    const params = {
+      jobId: "j-agent", prompt: "echo hi", cwd: "/tmp",
+      scheduleKind: "interval", scheduleValue: { minutes: 5, seconds: 0 },
+      onComplete: "/bin/true",
+    };
+    const rejected = await tool.execute!("call1", { ...params, agent: "command" });
+    assert.equal(rejected.isError, true);
+    assert.equal(readCatalog(dataDir).jobs.length, 0);
+    const result = await tool.execute!("call2", { ...params, agent: "codex" });
+    assert.notEqual(result.isError, true);
+    const job = readCatalog(dataDir).jobs.find((j) => j.id === "j-agent");
+    assert.equal(job.agent, "codex");
+    assert.equal(job.onComplete, undefined, "no on-complete hook");
+  });
+});
+
 test("extension: tick_create for once persists the absolute timestamp and consumption guard", async () => {
   await withCatalog([], async (_env, dataDir) => {
     const ext = await loadExtension();

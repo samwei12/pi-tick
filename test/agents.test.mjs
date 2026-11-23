@@ -36,6 +36,7 @@ ${events.map(e => `console.log(${JSON.stringify(JSON.stringify(e))});`).join("\n
     const options = { agentPath: exe, piPath: exe, transcriptsDir: join(dir, "runs"), logsDir: join(dir, "logs"), stderr: quiet };
     mkdirSync(options.logsDir, { recursive: true });
     const r = await runJob(job, "manual", options);
+    assert.equal(await r.callback, "exit 0");
     assert.equal(r.exitCode, 0);
     assert.equal(r.finalTextPreview, "DONE");
     const observed = JSON.parse(readFileSync(join(dir, "args.json"), "utf8"));
@@ -55,6 +56,7 @@ ${events.map(e => `console.log(${JSON.stringify(JSON.stringify(e))});`).join("\n
         : { type: "turn.failed", error: { message: "quota exhausted" } };
     writeFileSync(exe, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(failure))});\n`, { mode: 0o755 });
     const failed = await runJob(job, "manual", options);
+    assert.equal(await failed.callback, "exit 0");
     assert.equal(failed.exitCode, 1);
     assert.equal(failed.reason, "model_error");
     assert.equal(JSON.parse(readFileSync(join(dir, "callback-result.json"))).exitCode, 1);

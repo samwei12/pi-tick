@@ -1,15 +1,15 @@
 # Personal pi-tick fork
 
-Based on upstream pi-tick 0.1.6, retaining upstream Git history and MIT license.
-The changes are intentionally small: Pi/OpenCode adapters, unattended prompt context,
-one completion callback, and installation without starting Pi. Scheduling, timeouts,
-run history and retention remain upstream's. Model routing and fallback belong to
+Based on upstream pi-tick 0.2.1 plus `doctor` from upstream `main`.
+The fork adds OpenCode and Codex adapters, transcript rendering, and unattended
+prompt context. Scheduling, timeouts, run history and retention follow upstream.
+Model routing and fallback belong to
 an external provider such as magpie; pi-tick runs each task once.
 
 ## Install and update this fork
 
 Requires Node.js 20+ and the agent CLI you want to run. The standalone scheduler
-has no npm dependencies and does not require Pi to be installed when using OpenCode.
+has no npm dependencies. OpenCode, Codex and command jobs can run without Pi.
 
 ```sh
 git clone https://github.com/samwei12/pi-tick.git
@@ -31,7 +31,7 @@ pi-tick run sample --manual
 pi-tick enable sample
 ```
 
-`--agent` is `pi` (default), `opencode` or `command`. A `command` job runs its
+`--agent` is `pi` (default), `opencode`, `codex` or `command`. A `command` job runs its
 `--prompt` as a `/bin/sh` command line without any model, so plain scripts share
 the same schedule, run log, transcripts and failure records as agent jobs; the exit
 code decides success and the last stdout line becomes the run summary:
@@ -58,17 +58,20 @@ Raw JSONL remains unchanged for audits and callbacks.
 
 `--on-complete /absolute/path/to/executable` optionally invokes one executable
 in the task's working directory, with the saved run record as JSON on stdin.
-It runs after the task is recorded, for success and failure. It has a 30-second
-limit, never retries the task, and writes output/status to
-`<transcriptPath>.callback.log`. A zero agent exit means execution completed,
-not independent verification of the business result; inspect the task's own receipt.
+It runs after the task is recorded and inactive, for success and failure. It has
+a 30-second limit and appends output and status to `logs/<id>.callback.log`
+in the tick data directory. Verify business outcomes using the task's own receipt.
+
+Existing jobs keep their schedule and history. `pi-tick doctor --json` checks
+their current health. Registration fingerprints become available after the
+next `pi-tick enable <id>` for each job.
 
 To merge upstream updates: `git fetch upstream`, merge the selected upstream
 revision, run the upstream suite and `npm run test:agents`, then reinstall while
 idle. No model retry policy or notification provider is embedded in this fork.
 
-The original upstream documentation follows; its npm install instructions refer
-to the upstream distribution, not this fork.
+Upstream installation via npm is for the upstream distribution. Use the
+standalone checkout instructions above for this fork.
 
 ---
 
@@ -78,7 +81,8 @@ to the upstream distribution, not this fork.
 > launchd (macOS) or cron (Linux).
 
 Register a prompt + a schedule, and `pi-tick` fires it via your OS's
-native scheduler. The runner spawns `pi` in a fresh session, captures
+native scheduler. The runner spawns `pi` in a fresh session (or, for
+[command jobs](#command-jobs---agent-command), a plain shell command), captures
 the full event stream as a per-run **transcript**, and writes a
 `RunRecord` to `runs.jsonl`. Prompts starting with `/` use Pi RPC mode
 so slash commands execute as commands, not model-interpreted text. Jobs
@@ -93,7 +97,7 @@ exactly on time — the scheduler owns the timer.
 - Use the `/tick` slash command inside Pi to list, run, and delete jobs.
 - Use the `tick_create` / `tick_list` / `tick_delete` LLM tools to schedule
   from inside an agent session.
-- launchd fires the job at the scheduled time; the runner streams the full
+- launchd or cron fires the job at the scheduled time; the runner streams the full
   transcript, writes a `RunRecord` to `runs.jsonl`, and updates `lastRun` on
   the catalog. Transcripts are kept for 7 days or 500 MB per job, whichever
   comes first.
@@ -107,6 +111,9 @@ pi install npm:pi-tick
 # 2. One-time CLI symlink (so you can run `pi-tick` from the terminal)
 ln -s ~/.pi/agent/tick/pi-tick.mjs ~/.local/bin/pi-tick
 chmod +x ~/.pi/agent/tick/pi-tick.mjs
+#    From a source checkout you can instead run `npm run install:cli`
+#    (scripts/install.mjs): it syncs the CLI without opening a pi session
+#    and symlinks it into ~/.local/bin (override with PI_TICK_BIN_DIR).
 
 # 3. macOS TCC pre-flight: launchd-spawned processes can't show TCC dialogs.
 #    Run any job once interactively with `/tick run <id>` to answer any
@@ -150,19 +157,23 @@ pi-tick delete nightly-recap
 | Command | Purpose |
 |---|---|
 | `pi-tick add <id> ...` | Create a job in the catalog. **Disabled by default** — pass `--enabled` to also register a launchd plist. |
-| `pi-tick list [--json]` | Print all jobs as a table (or JSON). |
+| `pi-tick list [--json]` | Print all jobs as a table (or JSON). An enabled job shows `stale` or `overdue` instead of `scheduled` when `doctor` would flag it. |
 | `pi-tick delete <id>` | Remove a job (also unloads its plist if enabled). |
 | `pi-tick enable <id>` | Register / re-register the launchd plist. Idempotent. |
 | `pi-tick disable <id>` | Unload the plist and rename it to `.plist.disabled`. |
 | `pi-tick run <id> [--manual]` | Fire a job. With `--manual` it runs even if the job is disabled; without it (scheduler path) disabled jobs are skipped with exit 0. Only one run per job at a time: a start while the job is already running is refused (exit 5 with `--manual`, exit 0 from the scheduler). SIGTERM/SIGINT to the runner kills pi's process tree and records the run as `terminated` (exit 143). |
+| `pi-tick kill <id> [--grace-ms N]` | Terminate a running job's process group: SIGTERM, then SIGKILL after the grace period (default 5s). The run is recorded as `killed` (exit 143). |
 | `pi-tick log [id] [--limit N] [--failed] [--since <dur>]` | Tail the run log. `--failed` keeps only non-zero exits; `--since` keeps runs in the last `<dur>` (`30s`/`5m`/`2h`/`1d`). |
 | `pi-tick transcripts <id> [--limit N]` | List transcript files for a job, newest first. |
-| `pi-tick show <id> [--run N] [--tail M] [--raw] [--no-meta]` | Chat-style view of a transcript (default: latest). `--run N` picks the Nth most recent. `--tail M` keeps the last M assistant turns. `--raw` emits JSONL events, one per line (`event:` prefix for `jq` pipelines). `--no-meta` skips the run header. |
+| `pi-tick show <id> [--run N\|--run-id <id>] [--tail M] [--raw] [--no-meta]` | Chat-style view of a transcript (default: latest). `--run N` picks the Nth most recent; `--run-id` picks a run shown by `pi-tick log`. `--tail M` keeps the last M assistant turns. `--raw` emits JSONL events, one per line (`event:` prefix for `jq` pipelines). `--no-meta` skips the run header. |
 | `pi-tick config <set\|get\|unset> <key> [value]` | Read or write tick-scoped config. Today: `default-model` (see below). |
+| `pi-tick doctor [id] [--fix] [--json]` | Find enabled jobs that silently stopped firing (see below). Exits 1 when any job needs attention. |
 | `pi-tick help` | Print usage. |
 
 Flags for `add`:
-- `--prompt "..."` — required (≤ 16 KB)
+- `--prompt "..."` — required (≤ 16 KB). A prompt that itself starts with `--`
+  must use the `=` form, `--prompt='--foo bar'`; otherwise `--foo` is read as a
+  flag. Prompts starting with `-` or `@` reach pi unchanged (#41).
 - `--cwd <abs path>` — required, must exist
 - `--kind interval|daily|weekly|once` — required
 - `--minutes N --seconds N` — for `interval` (min total 5s; see "Interval support" below)
@@ -170,8 +181,19 @@ Flags for `add`:
 - `--at ISO-8601` — for `once`; absolute future timestamp with `:00` seconds and no fractional milliseconds
 - `--time HH:MM` — for `daily` and `weekly` (24h)
 - `--days mon,wed,fri` — for `weekly` (comma-separated, case-insensitive)
-- `--model <id>` — optional, passed to `pi` as `--model`
-- `--enabled` — also register the launchd plist in the same call
+- `--model <id>` — optional, passed to `pi` as `--model` (rejected for command jobs)
+- `--agent pi|command|opencode|codex` — optional, default `pi`; see [Command jobs](#command-jobs---agent-command).
+- `--on-complete <abs path>` — optional executable run after each run; see [Completion hook](#completion-hook---on-complete). CLI-only.
+- `--enabled` — also register the schedule (launchd plist / crontab entry) in the same call
+
+Runtime limits (all optional, in ms/bytes; `0` disables where allowed):
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--timeout-ms N` | 30 min | Wall-clock cap; the run is recorded as `timeout` (exit 124). |
+| `--idle-timeout-ms N` | off | Cap on time with no stdout/stderr output (`idle_timeout`). |
+| `--max-output-bytes N` | off | Transcript size cap; the child is killed when exceeded. |
+| `--kill-grace-ms N` | 5000 | Delay between SIGTERM and SIGKILL (must be ≥ 1). |
 
 ### Default model
 
@@ -191,6 +213,65 @@ pi-tick config get default-model     # prints MiniMax-M3
 pi-tick config unset default-model   # back to step 3
 ```
 
+### Agents
+
+Each job runs through an agent adapter (`extensions/tick/bin/agents/`):
+
+- `pi` (default) — runs `pi --mode json` (or `--mode rpc` for `/slash`
+  prompts) with the job's prompt and model.
+- `command` — runs the prompt as a shell command line, no model (below).
+
+### Command jobs (`--agent command`)
+
+`pi-tick add <id> --agent command --prompt "<shell command line>" ...` runs the
+prompt with `/bin/sh -c` in `--cwd`, with no model. Command jobs share
+schedules, timeouts, kill, the run log and transcripts with pi jobs:
+
+- The exit code decides success.
+- The last non-empty stdout line becomes the run summary (`finalTextPreview`),
+  and the error text when the command fails with nothing on stderr.
+- `pi-tick show` prints the output verbatim.
+- `--model` is rejected.
+
+Command jobs are CLI-only: the `tick_create` tool cannot choose `command`, so a
+model cannot schedule a shell command.
+
+### Completion hook (`--on-complete`)
+
+`pi-tick add <id> --on-complete /abs/path/to/executable ...` runs that
+executable after every run of the job, in the job's cwd, with the run record
+(the `runs.jsonl` line) as JSON on stdin.
+
+- It starts after the run is recorded and no longer active, so it cannot
+  block `pi-tick kill` or the next run.
+- It never changes the run's recorded outcome. It is killed with its process
+  group after 30s.
+- The path must exist and be executable when the job is added.
+- `pi-tick run --manual` waits for it before exiting and, if it is still
+  running after a second, says so on stderr.
+- Its stdout/stderr go to `logs/<id>.callback.log`, which is rotated and aged
+  out with the scheduler logs and removed by `pi-tick delete`.
+
+Like command jobs, it is CLI-only: `tick_create` has no field for it.
+
+### Silent-stop detection (`doctor`)
+
+`enable` bakes absolute paths into the scheduler entry, so a node upgrade via
+nvm or mise, a moved repo, or a hand-edited plist/crontab can stop a job
+without any error. `pi-tick doctor` checks every enabled job (or one `id`):
+
+| Status | Meaning |
+|---|---|
+| `stale` | The launchd/cron entry is missing, not loaded, differs from what `enable` registered, or a baked path is gone: node, the stable CLI, pi, `cwd`, `--on-complete`. |
+| `overdue` | The last run started before the previous expected fire. Calendar jobs get 10 minutes of grace; interval jobs tolerate one missed fire; plain launchd `StartInterval` jobs (no fixed phase) are overdue after two intervals plus 5 minutes. cron does not catch up after sleep, so a fire missed while asleep shows as `overdue`. |
+| `failing` | The last run failed. |
+
+`--fix` re-runs `enable` for jobs a fresh registration can repair (missing,
+unloaded or changed entry, missing node or pi): it re-resolves node and pi
+and rewrites the entry. Missing `cwd` or `--on-complete` must be fixed by
+hand. On `session_start` the extension shows one notice when any job needs
+attention.
+
 ### Inside a Pi session: `/tick`
 
 | Command | Purpose |
@@ -203,6 +284,7 @@ pi-tick config unset default-model   # back to step 3
 | `/tick delete <id>` | Delete a job. |
 | `/tick log [id]` | List recent runs. |
 | `/tick show <id>` | Chat-style view of a job's latest transcript. |
+| `/tick doctor [id]` | Check enabled jobs for silent stops (see above). |
 
 Argument completion works for all of these.
 
@@ -210,9 +292,12 @@ Argument completion works for all of these.
 
 | Tool | Args | Returns |
 |---|---|---|
-| `tick_create` | `jobId, prompt, cwd, scheduleKind, scheduleValue, enabled?, model?` | The new job (JSON). `scheduleKind=once` uses `scheduleValue.at`; interval/daily/weekly remain recurring. |
+| `tick_create` | `jobId, prompt, cwd, scheduleKind, scheduleValue, enabled?, agent?, model?, timeoutMs?, idleTimeoutMs?, maxOutputBytes?, killGraceMs?` | The new job (JSON). `scheduleKind=once` uses `scheduleValue.at`; interval/daily/weekly remain recurring. |
 | `tick_list` | — | The catalog as a JSON array. |
 | `tick_delete` | `jobId` | Confirmation. |
+
+`tick_create` accepts `pi`, `opencode` and `codex`. Command jobs and completion
+hooks are registered from the CLI.
 
 The LLM can create-and-enable in one call by passing `enabled: true` to
 `tick_create`. It cannot enable or disable existing jobs — to do that, the
@@ -224,7 +309,7 @@ hasn't already approved by creating.
 
 ```
 LLM tool    ──┐
-slash cmd   ──┼──►  extensions/tick/index.ts  ──spawn──►  pi-tick.mjs  ──spawn──►  pi
+slash cmd   ──┼──►  extensions/tick/index.ts  ──spawn──►  pi-tick.mjs  ──spawn──►  pi or /bin/sh (agent adapter)
 terminal    ──┘                            │
                                           ├─► jobs.json       (mode 0600)
                                           ├─► runs.jsonl      (mode 0600)
@@ -255,12 +340,20 @@ automatically.
   A Mac that's asleep with no one logged in will not fire scheduled jobs.
 - **No admin / sudo required.** `~/Library/LaunchAgents/` and per-user
   `launchctl` commands do not require elevation.
-- **The Mac will not wake from sleep for a scheduled fire.** launchd's
-  `StartCalendarInterval` has no wake-the-machine flag. If the Mac is
-  asleep at the scheduled time, the fire is missed. When the Mac wakes,
-  the missed fire is **not** replayed. Same behavior as cron. If "fire
-  even when asleep" is needed, that's a `pmset schedule` problem, out of
-  scope here.
+- **The Mac will not wake from sleep for a scheduled fire.** launchd has
+  no wake-the-machine flag. What happens to a missed fire depends on the
+  schedule kind:
+  - `daily`, `weekly`, `once` and calendar-form intervals use
+    `StartCalendarInterval`. A fire that falls while the Mac is asleep
+    runs **once when it wakes**; several missed fires are coalesced into
+    one. One-shot jobs more than 24h late are not run (see
+    [One-shot schedules](#one-shot-schedules)).
+  - Plain intervals use `StartInterval`. A fire due during sleep is
+    skipped; the next one runs on schedule.
+  - If the Mac was **powered off**, missed fires are not replayed.
+
+  Unlike cron, which skips missed fires on suspend. If "fire even when
+  asleep" is needed, that's a `pmset schedule` problem, out of scope here.
 - **TCC pre-flight is required.** See the install step above. Without it,
   a launchd-fired run that needs to touch `~/Documents` or similar will
   be silently denied.
@@ -369,20 +462,25 @@ still create-and-enable in one call by passing `enabled: true` to
 ```
 ~/.pi/agent/tick/                         # data dir, created on first session_start
 ├── jobs.json                             # the catalog (mode 0600)
-├── runs.jsonl                            # append-only audit log (mode 0600)
+├── runs.jsonl                            # append-only audit log (mode 0600; rotates to runs.jsonl.1 above 10 MB)
+├── config.json                           # tick-scoped config (default-model)
 ├── pi-tick.mjs                           # stable copy of the CLI (mode 0755)
 ├── runs/                                 # per-job transcripts (mode 0700)
 │   └── nightly-recap/                    # one dir per job
 │       └── 2026-06-15T02-00-04-123Z_7c8a1234.jsonl
-└── logs/                                 # launchd stdout/stderr (mode 0700)
+└── logs/                                 # scheduler + hook output (mode 0700)
     ├── nightly-recap.out.log
-    └── nightly-recap.err.log
-
-**Retention:** Each per-job log file (`logs/<id>.out.log`, `logs/<id>.err.log`) is capped by default to 7 days of age and 50 MB in size. Size-capping truncates the head of the file and preserves the tail (the most recent bytes). These thresholds can be overridden via the `PI_TICK_LOG_RETENTION_DAYS` and `PI_TICK_LOG_MAX_BYTES` environment variables.
+    ├── nightly-recap.err.log
+    └── nightly-recap.callback.log        # --on-complete output
 
 ~/Library/LaunchAgents/
-└── dev.pi.tick.<jobId>.plist             # one per enabled job
+└── dev.pi.tick.<jobId>.plist             # one per enabled job (macOS)
 ```
+
+**Log retention:** each per-job log file (`.out.log`, `.err.log`,
+`.callback.log`) is deleted once older than 7 days, and rotated to `<file>.1`
+when larger than 50 MB. Override with `PI_TICK_LOG_RETENTION_DAYS` and
+`PI_TICK_LOG_MAX_BYTES`.
 
 ### `jobs.json`
 
@@ -419,10 +517,19 @@ still create-and-enable in one call by passing `enabled: true` to
 - `id` — `^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`. Used as the plist label suffix.
 - `prompt` — non-empty, ≤ 16 KB.
 - `cwd` — absolute path; must exist at create-time.
-- `schedule` — one of `interval` (≥ 5s), `daily` (HH:MM), `weekly` (days + HH:MM).
+- `schedule` — one of `interval` (≥ 5s on launchd, ≥ 60s on cron), `daily` (HH:MM), `weekly` (days + HH:MM), `once` (ISO-8601 `at`).
 - `enabled` — boolean. **Default `false` on `add`.**
 - `model` — optional; passed to `pi` as `--model`.
 - `piPath` — internal; set by `enable` after resolving `which pi`.
+- `nodePath` — internal; the node binary `enable` baked into the entry.
+- `registration` — internal; `{ backend, fingerprint, registeredAt }` written
+  by `enable`. `fingerprint` hashes the rendered plist or cron line so
+  `doctor` can detect an entry that changed since. Jobs enabled before
+  `doctor` existed have none; re-enable them to record one.
+- `agent` — optional; `pi`, `command`, `opencode` or `codex`. Absent means pi.
+- `onComplete` — optional; absolute path of the `--on-complete` executable.
+- `timeoutMs`, `idleTimeoutMs`, `maxOutputBytes`, `killGraceMs` — runtime
+  limits; `null` means the runner's default.
 - `lastRun` — written by the runner; `null` until first run. Carries the
   same fields as a `RunRecord` (see below) plus `transcriptPath` and
   `finalTextPreview` so a fresh `pi-tick show <id>` can render the latest
@@ -434,10 +541,19 @@ still create-and-enable in one call by passing `enabled: true` to
 One JSON object per line, append-only:
 
 ```json
-{"runId":"7c8a1234","jobId":"nightly-recap","triggerKind":"external","startedAt":"2026-06-15T02:00:04.123Z","finishedAt":"2026-06-15T02:00:47.890Z","exitCode":0,"error":null,"tokens":{"input":1234,"output":567},"transcriptPath":"/Users/me/.pi/agent/tick/runs/nightly-recap/2026-06-15T02-00-04-123Z_7c8a1234.jsonl","transcriptBytes":12083,"finalTextPreview":"Done. Wrote .scratch/recap.md."}
+{"runId":"7c8a1234","jobId":"nightly-recap","triggerKind":"external","startedAt":"2026-06-15T02:00:04.123Z","finishedAt":"2026-06-15T02:00:47.890Z","exitCode":0,"reason":"exit_code","error":null,"model":"claude-sonnet-4-5","tokens":{"input":1234,"output":567},"transcriptPath":"/Users/me/.pi/agent/tick/runs/nightly-recap/2026-06-15T02-00-04-123Z_7c8a1234.jsonl","transcriptBytes":12083,"finalTextPreview":"Done. Wrote .scratch/recap.md."}
 ```
 
-- `triggerKind` — `"external"` (launchd) or `"manual"` (`/tick run` or `pi-tick run`).
+- `triggerKind` — `"external"` (launchd/cron) or `"manual"` (`/tick run` or `pi-tick run`).
+- `reason` — why the run ended: `exit_code`, `signal`, `spawn_error`,
+  `model_error`, `taskflow_failed`, `timeout`, `idle_timeout`, `killed`,
+  `terminated`, `output_cap`, or `once_missed`. `error` holds the
+  message (≤ 200 chars) when `exitCode` is non-zero.
+- `agent` — the adapter that ran the job (`pi`, `command`, `opencode` or `codex`). Upstream Pi runs may omit it.
+- A pi run counts as failed (`model_error`) when pi exits 0 but the last
+  assistant message stopped with `error`, `aborted` or `toolUse`. With pi
+  1.1+, a reply cut off at the model's output token limit makes `pi` exit 1,
+  so the run is recorded as failed with pi's warning as the error.
 - `tokens` — `{ input, output }` from the final `message_end` event. Anthropic-style cache fields (`cacheRead`, `cacheWrite`) are dropped from the record; the raw JSONL transcript preserves them.
 - `transcriptPath` / `transcriptBytes` — pointer to the full event stream
   in `runs/<jobId>/`. Survives even if the transcript file is later pruned.
@@ -519,11 +635,12 @@ npm test
 npm run test:macos
 ```
 
-Tests use Node's built-in `node:test` runner. No external dependencies.
+Tests use Node's built-in `node:test` runner and run against pi 1.6
+(`@earendil-works/pi-coding-agent` / `pi-ai` dev dependencies).
 The launchctl and `pi` calls are stubbed via PATH overrides; the test
 suite does not touch the user's real data dir or LaunchAgents.
 
-The current suite has **286 tests** across the CLI, catalog, extension,
+The current suite has **453 tests** across the CLI, catalog, extension,
 backends, runner, and transcript behavior (the macOS-only launchd smoke test
 is run separately via `npm run test:macos`).
 

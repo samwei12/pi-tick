@@ -1,5 +1,3 @@
-import { agentAdapter } from "./agents/index.mjs";
-import { runCallback } from "./callback.mjs";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, statSync, readdirSync, unlinkSync, renameSync, createWriteStream } from "node:fs";
@@ -13,8 +11,10 @@ import {
   RUNTIME_DEFAULTS,
 } from "./catalog.mjs";
 import { writeActiveRun, clearActiveRun, readKillRequest, processStart } from "./run-registry.mjs";
-import { runsFile } from "./paths.mjs";
+import { runsFile, JOB_LOG_FILES } from "./paths.mjs";
 import { transcriptStartMs } from "./format.mjs";
+import { agentAdapter } from "./agents/index.mjs";
+import { runCallback } from "./callback.mjs";
 
 export const TRANSCRIPT_RETENTION_DAYS = 7;
 export const TRANSCRIPT_MAX_BYTES_PER_JOB = 500 * 1024 * 1024;
@@ -92,7 +92,7 @@ export function pruneTranscripts(jobId, transcriptsDir, { now = Date.now(), stde
 export function pruneLogs(jobId, logsDir, { now = Date.now(), stderr, retentionDays = LOG_RETENTION_DAYS } = {}) {
   const ageCutoff = now - retentionDays * 86400_000;
   const maxBytes = Number.isSafeInteger(LOG_MAX_BYTES_PER_FILE) ? LOG_MAX_BYTES_PER_FILE : 50 * 1024 * 1024;
-  for (const suffix of [".out.log", ".err.log", ".out.log.1", ".err.log.1"]) {
+  for (const suffix of JOB_LOG_FILES) {
     const p = join(logsDir, `${jobId}${suffix}`);
     try {
       const st = statSync(p);
@@ -283,13 +283,15 @@ function buildRunRecord({
   } else if (signal) {
     reason = "signal";
     error = `killed by ${signal}`;
-  } else if (finalError) {
+  } else if (exitCode === 0 && finalError) {
     // pi exits 0 even when the model call itself failed (issue #13).
     exitCode = 1;
     reason = "model_error";
     error = finalError.slice(0, 200);
   } else if (exitCode === 0) {
-    const taskflowFailure = extractTaskflowFailure(finalText);
+    // Taskflow failures are reported in pi's final text; a command job's
+    // stdout is the script's own business.
+    const taskflowFailure = agent === "pi" ? extractTaskflowFailure(finalText) : null;
     if (taskflowFailure) {
       exitCode = 1;
       reason = "taskflow_failed";
@@ -300,8 +302,8 @@ function buildRunRecord({
   } else {
     reason = "exit_code";
     const sig = extractStderrSignature(stderrBuf);
-    // Command jobs often report failures on stdout; fall back to the final line.
-    const fallback = stderrBuf.trim().split("\n").pop() || finalText || "";
+    // Command jobs often report failures on stdout; fall back to its last line.
+    const fallback = stderrBuf.trim().split("\n").pop() || finalError || (agent === "command" ? finalText : "") || "";
     error = (sig || fallback).slice(0, 200) || null;
   }
 
@@ -323,6 +325,15 @@ function buildRunRecord({
       : finalText;
   }
   return record;
+}
+
+// runJob's result carries the --on-complete callback's promise as a
+// non-enumerable `callback` (resolves to its status, or null when the job
+// has none). runJob itself does not wait for it; a caller that is about to
+// exit (cmdRun) must.
+function withCallback(result, callback) {
+  Object.defineProperty(result, "callback", { value: callback, enumerable: false });
+  return result;
 }
 
 // ─── Phase: catalog bookkeeping + prune trigger ────────────────────────
@@ -383,7 +394,7 @@ export async function runJob(job, trigger, options) {
 
   const adapter = agentAdapter(job.agent);
   const { isSlashCommand, args, effectiveModel } = adapter.plan(job, { defaultModel });
-  const executable = options.agentPath || piPath;
+  const executable = options.agentPath ?? (adapter.id === "pi" ? piPath : adapter.resolve(job));
 
   const startedAt = new Date().toISOString();
   const runId = randomBytes(4).toString("hex");
@@ -407,6 +418,7 @@ export async function runJob(job, trigger, options) {
 
   const triggerKind = trigger || "external";
 
+  // PWD matches cwd so shells and tools that trust $PWD see the job's directory.
   const env = { ...process.env, PWD: job.cwd, CONTEXT_MODE_BRIDGE_DEPTH: process.env.CONTEXT_MODE_BRIDGE_DEPTH || "1" };
   if (envPath) env.PATH = envPath;
 
@@ -436,8 +448,10 @@ export async function runJob(job, trigger, options) {
     await updateLastRunAndPrune(job.id, record, {
       transcriptPath: existingTranscriptPath, finishedAt, transcriptsDir, logsDir, stderr,
     });
-    await runCallback(job, record, { stderr });
-    return { ...record, transcriptPath: existingTranscriptPath, transcriptBytes: existingTranscriptPath ? 0 : null };
+    return withCallback(
+      { ...record, transcriptPath: existingTranscriptPath, transcriptBytes: existingTranscriptPath ? 0 : null },
+      runCallback(job, record, { logsDir, stderr }),
+    );
   }
 
   // Record the run as active only once the child actually exists. `pid`
@@ -467,7 +481,7 @@ export async function runJob(job, trigger, options) {
   }
   const rpc = adapter.lifecycle({ isSlashCommand, child });
   // Keep RPC stdin open until the assistant turn finishes (see
-  // createRpcLifecycle above for why).
+  // createRpcLifecycle in agents/pi.mjs for why).
   rpc.writePrompt(job.prompt);
 
   // Issue #48 — trigger is always passed explicitly by callers now (cmdRun
@@ -588,12 +602,14 @@ export async function runJob(job, trigger, options) {
 
       await updateLastRunAndPrune(job.id, record, { transcriptPath, finishedAt, transcriptsDir, logsDir, stderr });
 
-      await runCallback(job, record, { stderr });
       liveRuns.delete(handle);
       syncSignalHandlers();
       markFinished();
 
-      resolve({
+      // --on-complete runs only now: the run is recorded and no longer
+      // active, so a slow callback cannot hold the job's slot or delay
+      // `pi-tick kill`/concurrency checks.
+      resolve(withCallback({
         exitCode: record.exitCode,
         reason: record.reason,
         error: record.error,
@@ -604,7 +620,7 @@ export async function runJob(job, trigger, options) {
         transcriptBytes,
         tokens: record.tokens,
         finalTextPreview: record.finalTextPreview,
-      });
+      }, runCallback(job, record, { logsDir, stderr })));
     };
 
     child.on("error", (err) => {

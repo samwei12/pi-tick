@@ -1,4 +1,3 @@
-import { agentAdapter } from "../agents/index.mjs";
 // commands/add.mjs — `pi-tick add <id> ...` and the tick intake it shares
 // with the extension's `tick_create` LLM tool (extensions/tick/index.ts).
 //
@@ -10,6 +9,9 @@ import { agentAdapter } from "../agents/index.mjs";
 // (`list --json`) just to recover a job object cmdAdd already held in
 // memory.
 
+import { isAbsolute } from "node:path";
+import { statSync, accessSync, constants as fsConstants } from "node:fs";
+import { agentAdapter } from "../agents/index.mjs";
 import { ensureDataDirs, loadCatalog, saveCatalog, findJob, withCatalogLock } from "../catalog.mjs";
 import { parseFlags, flagString, flagOptionalString, flagOptionalU32 } from "../argv.mjs";
 import { fail } from "../errors.mjs";
@@ -43,6 +45,19 @@ export function scheduleOptsFromScheduleValue(kind, scheduleValue) {
   return opts;
 }
 
+// The callback only runs after a job fires, so catch a typo or a missing
+// chmod +x at add time instead of in logs/<id>.callback.log hours later.
+function validateExecutable(path) {
+  let st;
+  try { st = statSync(path); } catch {
+    fail(`--on-complete: ${path} does not exist`, 2);
+  }
+  if (!st.isFile()) fail(`--on-complete: ${path} is not a file`, 2);
+  try { accessSync(path, fsConstants.X_OK); } catch {
+    fail(`--on-complete: ${path} is not executable`, 2);
+  }
+}
+
 export async function createTick(params, { stdout = process.stdout, stderr = process.stderr } = {}) {
   const id = String(params.jobId);
   validateId(id);
@@ -53,11 +68,18 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
   const kind = String(params.scheduleKind);
   const enabled = params.enabled === true;
   const model = params.model ? String(params.model) : null;
-  const agent = agentAdapter(params.agent).id;
-  if (agent === "opencode" && prompt.trimStart().startsWith("/")) fail("slash commands require agent pi", 2);
-  if (agent === "command" && model) fail("command jobs run a shell command and take no --model", 2);
-  const onComplete = params.onComplete || null;
-  if (onComplete && typeof onComplete !== "string") fail("onComplete must be an executable path", 2);
+  let agent;
+  try { agent = agentAdapter(params.agent == null ? "pi" : String(params.agent)).id; }
+  catch (err) { fail(err.message, 2); }
+  if (agent === "command" && model) fail(`command jobs run a shell command and take no --model`, 2);
+  if ((agent === "opencode" || agent === "codex") && prompt.trimStart().startsWith("/")) {
+    fail("slash commands require agent pi", 2);
+  }
+  const onComplete = params.onComplete == null ? null : params.onComplete;
+  if (onComplete !== null && (typeof onComplete !== "string" || !isAbsolute(onComplete))) {
+    fail(`--on-complete must be an absolute path to an executable`, 2);
+  }
+  if (onComplete !== null) validateExecutable(onComplete);
 
   // Runtime controls arrive as plain numbers here (CLI flags are parsed by
   // the caller, the tool's params are already numbers) — reuse
@@ -95,8 +117,8 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
     enabled: false,
     ...(kind === KIND_ONCE ? { onceConsumedAt: null } : {}),
     model,
-    agent,
-    onComplete,
+    ...(agent !== "pi" ? { agent } : {}),
+    ...(onComplete ? { onComplete } : {}),
     piPath: null,
     nodePath: null,
     createdAt: now,
@@ -172,6 +194,8 @@ export async function cmdAdd(argv, { stdout = process.stdout, stderr = process.s
   const kind = flagString(flags, "kind");
   const enabled = flags.enabled === true || flags.enabled === "true";
   const model = flagOptionalString(flags, "model");
+  const agent = flagOptionalString(flags, "agent");
+  const onComplete = flagOptionalString(flags, "on-complete");
   // A bare value flag becomes `true`, which downstream validators would
   // coerce (Number(true) === 1) or stringify; reject it up front.
   for (const name of ["minutes", "seconds", "offset-minutes", "offset-seconds", "time", "days", "at"]) {
@@ -186,8 +210,10 @@ export async function cmdAdd(argv, { stdout = process.stdout, stderr = process.s
     scheduleOpts: flags,
     enabled,
     model,
-    agent: flagOptionalString(flags, "agent"),
-    onComplete: flagOptionalString(flags, "on-complete"),
+    // CLI-only: the tick_create tool never passes command or onComplete
+    // (see agents/command.mjs and callback.mjs).
+    agent,
+    onComplete,
     // Raw flag values (string, `true` for a bare flag, or undefined) —
     // createTick is the single place that runs them through
     // flagOptionalU32's validation, for both this CLI path and the tool.

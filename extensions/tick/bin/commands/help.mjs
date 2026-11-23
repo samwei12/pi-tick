@@ -14,8 +14,7 @@ Usage:
                    [--minutes N] [--seconds N] [--at ISO-8601] \\
                    [--offset-minutes N] [--offset-seconds N] \\
                    [--time HH:MM] [--days mon,wed,fri] \\
-                   [--agent pi|opencode|command|codex] [--on-complete <executable>] [--model <id>] \\
-                   [--enabled] \\
+                   [--agent pi|command|opencode|codex] [--model <id>] [--on-complete <abs path>] [--enabled] \\
                    [--timeout-ms N] [--idle-timeout-ms N] \\
                    [--max-output-bytes N] [--kill-grace-ms N]
   pi-tick list [--json]
@@ -28,6 +27,7 @@ Usage:
   pi-tick transcripts <id> [--limit N]
   pi-tick show <id> [--run N|--run-id <id>] [--tail M] [--raw] [--no-meta]
   pi-tick config <set|get|unset> <key> [value]
+  pi-tick doctor [id] [--fix] [--json]
   pi-tick help
 
 Interval offsets (--offset-minutes) need whole minutes smaller than the
@@ -38,6 +38,15 @@ Jobs are disabled by default; pass --enabled to schedule them.
 
 --agent command runs --prompt as a /bin/sh command line with no model; the
 exit code decides success and the last stdout line is the run summary.
+
+--on-complete runs an executable after each run is recorded, with the run
+record as JSON on stdin (30s limit). Output: logs/<id>.callback.log.
+
+  pi-tick doctor        # find enabled jobs that silently stopped: missing or
+                        # changed scheduler entry, node/pi/cwd/--on-complete
+                        # path gone (e.g. after an nvm/mise upgrade), missed
+                        # fires, failing last run. Exits 1 if any need attention.
+  pi-tick doctor --fix  # re-register repairable jobs with fresh node/pi paths
 
   pi-tick kill <id>  # terminate a running job and everything it spawned;
                      # sends SIGTERM, then SIGKILL after the grace period

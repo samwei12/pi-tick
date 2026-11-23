@@ -1,4 +1,3 @@
-import { agentAdapter } from "../agents/index.mjs";
 // commands/enable.mjs — `pi-tick enable <id>`. `cmdEnableInternal` is also
 // called by commands/add.mjs for `pi-tick add --enabled`.
 
@@ -8,6 +7,7 @@ import { stableCliPath, logsDir } from "../paths.mjs";
 import { parseFlags } from "../argv.mjs";
 import { fail } from "../errors.mjs";
 import { resolveNodePath, augmentedPath } from "../bin-resolve.mjs";
+import { agentAdapter } from "../agents/index.mjs";
 import { activeBackend } from "../backend-info.mjs";
 import { KIND_ONCE, validateOnceAt } from "../schedule.mjs";
 
@@ -26,7 +26,7 @@ export async function cmdEnableInternal(id, { skipCatalogExistsCheck = false, st
   // Validate that the stable script path exists; if not, the session_start
   // sync hasn't run yet.
   if (!existsSync(stableCliPath())) {
-    fail(`stable CLI not found at ${stableCliPath()}; run node scripts/install.mjs in the pi-tick checkout`, 1);
+    fail(`stable CLI not found at ${stableCliPath()}; open a pi session once to sync it (session_start copies it), or run 'node scripts/install.mjs' from a pi-tick checkout`, 1);
   }
 
   const nodePath = resolveNodePath();
@@ -34,8 +34,8 @@ export async function cmdEnableInternal(id, { skipCatalogExistsCheck = false, st
     fail(`could not resolve 'node' on PATH; install Node.js or set up ~/.local/bin`, 1);
   }
   const adapter = agentAdapter(preJob.agent);
-  const piPath = adapter.resolve(preJob);
-  if (!piPath) {
+  const executable = adapter.resolve({});
+  if (!executable) {
     fail(`could not resolve '${adapter.id}' on PATH`, 1);
   }
 
@@ -76,10 +76,17 @@ export async function cmdEnableInternal(id, { skipCatalogExistsCheck = false, st
       } catch { /* swallow */ }
     } else {
       job.enabled = true;
-      if (adapter.id === "pi") job.piPath = piPath;
-      else job.agentPath = piPath;
+      job.piPath = adapter.id === "pi" ? executable : null;
+      if (adapter.id !== "pi") job.agentPath = executable;
       job.nodePath = nodePath;
       job.updatedAt = new Date().toISOString();
+      // What we handed the scheduler, so `pi-tick doctor` can tell a
+      // hand-edited, replaced, or vanished entry from the one we wrote.
+      job.registration = {
+        backend: activeBackend().name,
+        fingerprint: result.fingerprint ?? null,
+        registeredAt: job.updatedAt,
+      };
       saveCatalog(catalog);
     }
   });

@@ -1,4 +1,3 @@
-import { agentAdapter } from "../agents/index.mjs";
 // commands/run.mjs — `pi-tick run <id> [--manual]`. Fired by launchd/cron as
 // a subprocess (`node pi-tick.mjs run <id>`) or in-process by the extension.
 
@@ -10,6 +9,8 @@ import { parseFlags } from "../argv.mjs";
 import { fail } from "../errors.mjs";
 import { resolveNodePath, augmentedPath } from "../bin-resolve.mjs";
 import { runJob } from "../runner.mjs";
+import { CALLBACK_TIMEOUT_MS } from "../callback.mjs";
+import { agentAdapter } from "../agents/index.mjs";
 import { getActiveRun } from "../run-registry.mjs";
 import { activeBackend } from "../backend-info.mjs";
 
@@ -20,6 +21,20 @@ import { activeBackend } from "../backend-info.mjs";
 // Outside [at - EARLY, at + LATE] an external trigger does not run the job.
 export const ONCE_EARLY_GRACE_MS = 60 * 1000;
 export const ONCE_LATE_GRACE_MS = 24 * 60 * 60 * 1000;
+
+// How long a manual run waits on a still-running --on-complete callback
+// before saying so, so `pi-tick run --manual` doesn't look hung for up to
+// CALLBACK_TIMEOUT_MS. Scheduler runs stay quiet (their stderr is a log file).
+export const CALLBACK_NOTICE_DELAY_MS = 1000;
+
+export async function waitForCallback(callback, { manual, stderr, noticeDelayMs = CALLBACK_NOTICE_DELAY_MS }) {
+  if (!callback) return;
+  if (!manual) { await callback; return; }
+  const timer = setTimeout(() => {
+    stderr.write(`pi-tick: run finished; waiting for --on-complete (up to ${CALLBACK_TIMEOUT_MS / 1000}s)…\n`);
+  }, noticeDelayMs);
+  try { await callback; } finally { clearTimeout(timer); }
+}
 
 // Best-effort removal of the scheduler entry; never fails the run.
 async function unregisterQuietly(id, stderr, what) {
@@ -96,10 +111,14 @@ export async function cmdRun(argv, { stdout = process.stdout, stderr = process.s
     return 6;
   }
 
-  const adapter = agentAdapter(job.agent);
-  const piBinary = adapter.resolve(job);
-  if (!piBinary || !existsSync(piBinary)) {
-    stderr.write(`pi-tick: could not resolve '${adapter.id}' binary\n`);
+  let adapter;
+  try { adapter = agentAdapter(job.agent); }
+  catch (err) { stderr.write(`pi-tick: ${err.message}\n`); return 7; }
+  const executable = adapter.resolve(job);
+  if (!executable || !existsSync(executable)) {
+    stderr.write(adapter.id === "pi"
+      ? `pi-tick: could not resolve 'pi' binary; set job.piPath or install pi\n`
+      : `pi-tick: could not resolve '${adapter.id}' binary\n`);
     return 7;
   }
 
@@ -143,8 +162,7 @@ export async function cmdRun(argv, { stdout = process.stdout, stderr = process.s
 
   const result = await runJob(job, trigger, {
     nodePath: nodeBinary,
-    piPath: piBinary,
-    agentPath: piBinary,
+    agentPath: executable,
     transcriptsDir: transcriptsDir(),
     logsDir: logsDir(),
     envPath: augmentedPath(),
@@ -157,6 +175,10 @@ export async function cmdRun(argv, { stdout = process.stdout, stderr = process.s
   // runJob kills Pi before it starts. Correctness does not depend on this
   // succeeding: onceConsumedAt is already durable, so a stale calendar entry
   // can never run the prompt again. This is best-effort cleanup.
+  // The process exits as soon as this returns, so let --on-complete finish
+  // first (it is bounded by CALLBACK_TIMEOUT_MS). Before the one-shot
+  // unregister: under launchd, bootout terminates this process.
+  await waitForCallback(result.callback, { manual: trigger === "manual", stderr });
   if (claimedOnce) await unregisterQuietly(id, stderr, "one-shot");
   return result.exitCode;
 }
