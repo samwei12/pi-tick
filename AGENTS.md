@@ -27,7 +27,9 @@ and cron start that copy, so a source change does nothing until it is installed.
 
 Keep the diff from upstream small: adapters live in `extensions/tick/bin/agents/<agent>.mjs`
 (command args, executable lookup, event parsing); the runner owns process lifetime and
-storage. Scheduling, timeouts, history and retention stay upstream's. No model retry,
+storage. Timeouts, history and retention stay upstream's; scheduling keeps upstream's
+interval/daily/weekly/once and adds the fork's `cron` kind (`bin/cron-expr.mjs`, see
+README). No model retry,
 fallback or notification logic here; that belongs to the caller. Update README's fork
 section when adding an agent or flag. Upstream merges: see README.
 

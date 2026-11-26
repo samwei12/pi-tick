@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Fork: `cron` schedule kind — standard 5-field cron expressions (`--cron "0 8-22 * * 1-5"`, `--kind cron` or implied by `--cron`; `tick_create` gains `scheduleValue.expr`). Supports `*`, values, lists, ranges and `*/n` / `a-b/n` steps; weekday 0/7 = Sunday; Vixie day-of-month/day-of-week OR semantics. launchd renders an exact `StartCalendarInterval` expansion (capped at 1024 entries, rejected at add time beyond that); the cron backend passes the expression through unchanged. `list`/`show`/next-fire and `doctor`'s previous-fire support the new kind; existing interval/daily/weekly/once jobs are unaffected.
 - Fork: `codex` and `opencode` adapters with unattended prompt context and readable transcripts. Codex model ids support an `#effort` suffix and the fork's gateway prefix convention.
 - `pi-tick doctor [id] [--fix] [--json]` finds enabled jobs that silently stopped firing: a missing, unloaded or changed launchd/cron entry, a baked node, CLI, pi, `cwd` or `--on-complete` path that no longer exists (e.g. after an nvm or mise node upgrade), a missed expected fire, or a failing last run. `--fix` re-registers the repairable ones with freshly resolved paths. Also `/tick doctor` (#61).
 - `pi-tick list` shows `stale` or `overdue` for enabled jobs doctor would flag.
