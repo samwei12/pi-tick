@@ -22,6 +22,7 @@ import { homedir } from "node:os";
 
 import { logsDir as defaultLogsDir } from "../paths.mjs";
 import { resolveScheduleFields, intervalCalendarForm, CALENDAR_INTERVAL_HINT } from "../schedule.mjs";
+import { parseCronExpr, cronCalendarDicts } from "../cron-expr.mjs";
 
 const LABEL_PREFIX = "dev.pi.tick.";
 
@@ -60,6 +61,15 @@ function intervalError(fields) {
     return `launchd cannot render this interval offset: ${form.error} (offsets must be whole minutes smaller than the interval; ${CALENDAR_INTERVAL_HINT})`;
   }
   return null;
+}
+
+// Returns an error string when a cron expression cannot be rendered: a
+// malformed expression (hand-edited catalog) or an expansion beyond the
+// StartCalendarInterval entry cap.
+function cronError(schedule) {
+  let parsed;
+  try { parsed = parseCronExpr(schedule.value?.expr); } catch (err) { return err.message; }
+  return cronCalendarDicts(parsed).error ?? null;
 }
 
 export function renderPlist(job, opts) {
@@ -121,6 +131,20 @@ export function renderPlist(job, opts) {
     scheduleKeys = `  <key>StartCalendarInterval</key>\n  <array>\n${entries}\n  </array>\n`;
   } else if (job.schedule.kind === "once") {
     scheduleKeys = `  <key>StartCalendarInterval</key>\n  <dict>\n    <key>Month</key>\n    <integer>${fields.month}</integer>\n    <key>Day</key>\n    <integer>${fields.day}</integer>\n    <key>Hour</key>\n    <integer>${fields.hour}</integer>\n    <key>Minute</key>\n    <integer>${fields.minute}</integer>\n  </dict>\n`;
+  } else if (job.schedule.kind === "cron") {
+    // One dict per calendar combination; omitted keys are launchd wildcards.
+    // The DOM/DOW OR case is already expanded to separate dicts by
+    // cronCalendarDicts (a single dict would AND the two day fields).
+    const expanded = cronCalendarDicts(parseCronExpr(job.schedule.value.expr));
+    if (expanded.error) throw new Error(expanded.error);
+    const dicts = expanded.dicts.map((d) => {
+      const keys = ["Month", "Day", "Weekday", "Hour", "Minute"]
+        .filter((k) => d[k] !== undefined)
+        .map((k) => `    <key>${k}</key>\n    <integer>${d[k]}</integer>`)
+        .join("\n");
+      return keys ? `  <dict>\n${keys}\n  </dict>` : `  <dict/>`;
+    });
+    scheduleKeys = `  <key>StartCalendarInterval</key>\n  <array>\n${dicts.join("\n")}\n  </array>\n`;
   }
 
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -211,6 +235,7 @@ export const launchdBackend = {
   name: "launchd",
   minimumIntervalSeconds: 5,
   scheduleError: (schedule) => {
+    if (schedule.kind === "cron") return cronError(schedule);
     if (schedule.kind !== "interval") return null;
     return intervalError(resolveScheduleFields(schedule));
   },
