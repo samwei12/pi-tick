@@ -1,4 +1,5 @@
-// commands/log.mjs — `pi-tick log [id] [--limit N] [--failed] [--since <dur>]`.
+// commands/log.mjs — `pi-tick log [id] [--limit N] [--failed] [--since <dur>] [--all]`.
+// `skipped` runs (a --when guard that found nothing to do) are hidden unless --all.
 
 import { existsSync } from "node:fs";
 import { runsFile } from "../paths.mjs";
@@ -25,8 +26,9 @@ export function cmdLog(argv, { stdout = process.stdout, stderr = process.stderr 
   const pos = flags._;
   const id = pos[0] || null;
   const limit = flags.limit === undefined || flags.limit === true ? 10 : Number(flags.limit);
-  if (!Number.isFinite(limit) || limit < 0) fail(`--limit must be a non-negative number (got '${flags.limit}')`, 2);
+  if (!Number.isInteger(limit) || limit < 0) fail(`--limit must be a non-negative integer (got '${flags.limit}')`, 2);
   const onlyFailed = flags.failed === true || flags.failed === "true";
+  const showSkipped = flags.all === true || flags.all === "true";
   let sinceMs = null;
   if (flags.since !== undefined) {
     sinceMs = parseSinceDuration(String(flags.since));
@@ -41,9 +43,15 @@ export function cmdLog(argv, { stdout = process.stdout, stderr = process.stderr 
 
   // Tail by reading backwards in 64KB chunks and counting newlines.
   // Over-fetch so post-filters still have enough to fill --limit.
-  const overFetch = Math.max(limit * 5 + 1000, (sinceMs != null ? 5000 : 0));
+  // With an id or --failed filter the matches can be arbitrarily far back, so
+  // scan the whole history (current + rotated file).
+  // Skipped rows are filtered out, so without --all they can bury the rest.
+  const overFetch = id !== null || onlyFailed || limit === 0 || !showSkipped
+    ? Infinity
+    : Math.max(limit * 5 + 1000, (sinceMs != null ? 5000 : 0));
   const all = tailRunLines(overFetch);
   const records = [];
+  const skippedAt = []; // startedAt of skipped rows hidden by default
   for (const line of all) {
     if (!line.trim()) continue;
     try {
@@ -54,13 +62,19 @@ export function cmdLog(argv, { stdout = process.stdout, stderr = process.stderr 
         const t = new Date(rec.startedAt).getTime();
         if (!Number.isFinite(t) || t < Date.now() - sinceMs) continue;
       }
+      if (rec.reason === "skipped" && !showSkipped) { skippedAt.push(String(rec.startedAt)); continue; }
       records.push(rec);
     } catch (err) {
       stderr.write(`pi-tick: warning: skipping malformed run line: ${err.message}\n`);
     }
   }
   // Take last N.
-  const tail = records.slice(-limit);
+  // --limit 0 means all (documented in the README).
+  const tail = limit === 0 ? records : records.slice(-limit);
+
+  // Hint at hidden skipped rows within the span shown (all of them if none shown).
+  const spanStart = tail.length > 0 ? String(tail[0].startedAt) : "";
+  const hiddenSkipped = skippedAt.filter((t) => t >= spanStart).length;
 
   if (tail.length === 0) {
     // Distinguish "no runs at all" from "no runs match filters" so the
@@ -70,6 +84,8 @@ export function cmdLog(argv, { stdout = process.stdout, stderr = process.stderr 
     if (sinceMs != null) filterDesc.push(`--since ${flags.since}`);
     if (filterDesc.length > 0) {
       stdout.write(`(no runs match ${filterDesc.join(" ")})\n`);
+    } else if (hiddenSkipped > 0) {
+      stdout.write(`(no runs yet besides ${hiddenSkipped} skipped; use --all to show them)\n`);
     } else if (id) {
       stdout.write(`(no runs for job '${id}')\n`);
     } else {
@@ -78,7 +94,11 @@ export function cmdLog(argv, { stdout = process.stdout, stderr = process.stderr 
     return 0;
   }
 
-  const headers = ["jobId", "runId", "startedAt", "finishedAt", "duration", "exitCode", "tokens", "transcript", "error"];
+  // The branch column (worktree-isolated runs: `tick/<id>/<runId>`, the
+  // diffstat in parentheses) only appears when a shown run has a branch.
+  const showBranch = tail.some((r) => r.branch);
+  const headers = ["jobId", "runId", "startedAt", "finishedAt", "duration", "exitCode", "tokens",
+    ...(showBranch ? ["branch"] : []), "transcript", "error"];
   const rows = tail.map((r) => [
     r.jobId,
     r.runId || "",
@@ -87,9 +107,11 @@ export function cmdLog(argv, { stdout = process.stdout, stderr = process.stderr 
     `${durationSeconds(r.startedAt, r.finishedAt)}s`,
     String(r.exitCode),
     r.tokens ? `${r.tokens.input}/${r.tokens.output}` : "",
+    ...(showBranch ? [r.branch ? `${r.branch}${r.diffstat ? ` (${r.diffstat.filesChanged}f +${r.diffstat.insertions} -${r.diffstat.deletions})` : ""}` : ""] : []),
     r.transcriptPath || "",
-    r.error || "",
+    r.error || (r.worktreeError ? `worktree: ${r.worktreeError}` : "") || (r.reason === "skipped" ? "skipped" : ""),
   ]);
   printTable([headers, ...rows], { stdout });
+  if (hiddenSkipped > 0) stdout.write(`(${hiddenSkipped} skipped run(s) hidden; use --all to show them)\n`);
   return 0;
 }

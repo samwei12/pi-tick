@@ -8,12 +8,12 @@ function taskflowPrompt(prompt) {
   const text = String(prompt).trim();
   let name = null;
   let rest = "";
-  const shortcut = text.match(/^\/tf:([^\s]+)(?:\s+(.*))?$/);
+  const shortcut = text.match(/^\/tf:([^\s]+)(?:\s+([\s\S]*))?$/);
   if (shortcut) {
     name = shortcut[1];
     rest = shortcut[2] || "";
   } else {
-    const run = text.match(/^\/tf\s+run\s+([^\s]+)(?:\s+(.*))?$/);
+    const run = text.match(/^\/tf\s+run\s+([^\s]+)(?:\s+([\s\S]*))?$/);
     if (run) {
       name = run[1];
       rest = run[2] || "";
@@ -21,11 +21,21 @@ function taskflowPrompt(prompt) {
   }
   if (!name) return null;
   const args = {};
-  for (const part of rest.split(/\s+/).filter(Boolean)) {
-    const i = part.indexOf("=");
-    if (i > 0) args[part.slice(0, i)] = part.slice(i + 1);
+  // key=value pairs; a value may be "double quoted" (with \" and \\ escapes),
+  // 'single quoted', or a bare run of non-space characters.
+  for (const m of rest.matchAll(/(?<!\S)([^\s=]+)=("(?:[^"\\]|\\.)*"|'[^']*'|\S*)/g)) {
+    const raw = m[2];
+    if (raw.length >= 2 && raw[0] === '"' && raw.endsWith('"')) args[m[1]] = raw.slice(1, -1).replace(/\\(["\\])/g, "$1");
+    else if (raw.length >= 2 && raw[0] === "'" && raw.endsWith("'")) args[m[1]] = raw.slice(1, -1);
+    else args[m[1]] = raw;
   }
   return `Call the taskflow tool exactly once with ${JSON.stringify({ action: "run", name, args })}. Do not call any other tool. Do not inspect files. Return only the taskflow result.`;
+}
+
+// True when the job's prompt is a saved-taskflow invocation (/tf:name or
+// /tf run name), i.e. one whose final text may carry a taskflow failure report.
+export function isTaskflowPrompt(prompt) {
+  return taskflowPrompt(prompt) !== null;
 }
 
 // pi's CLI parser has no `--` end-of-options marker: a positional argument
@@ -43,14 +53,25 @@ export function protectPromptArg(prompt) {
 // (including saved taskflows — /tf itself expands to a model turn, and
 // unconstrained scheduled runs often pick the wrong first tool) runs as a
 // one-shot prompt.
-export function buildRunArgs(job, { defaultModel }) {
-  const tfPrompt = taskflowPrompt(job.prompt);
-  const isSlashCommand = !tfPrompt && job.prompt.trimStart().startsWith("/");
+//
+// `promptText` is the prompt with `{{when.stdout}}` filled in. Which mode the
+// job runs in is decided from the ORIGINAL job.prompt only, so guard output
+// (possibly from untrusted data) can never turn a prompt into a slash command
+// or a taskflow call; promptText only supplies the text that is sent.
+export function buildRunArgs(job, { defaultModel, promptText = job.prompt }) {
+  const tfBase = taskflowPrompt(job.prompt);
+  const tfPrompt = tfBase && (taskflowPrompt(promptText) ?? tfBase);
+  const isSlashCommand = !tfBase && job.prompt.trimStart().startsWith("/");
   const args = isSlashCommand ? ["--mode", "rpc", "--no-session"] : ["--mode", "json", "-p", "--no-session"];
   const effectiveModel = job.model ?? defaultModel ?? null;
   if (effectiveModel) args.push("--model", effectiveModel);
   if (tfPrompt) args.push("--tools", "taskflow");
-  if (!isSlashCommand) args.push(protectPromptArg(tfPrompt || scheduledPrompt(job)));
+  if (!isSlashCommand) {
+    let text = tfPrompt || scheduledPrompt({ ...job, prompt: promptText });
+    // A non-slash prompt must not become one through the inserted text.
+    if (!tfPrompt && text.trimStart().startsWith("/")) text = ` ${text}`;
+    args.push(protectPromptArg(text));
+  }
   return { isSlashCommand, args, effectiveModel };
 }
 

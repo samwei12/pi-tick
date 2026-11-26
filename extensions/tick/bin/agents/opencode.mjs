@@ -1,10 +1,10 @@
 import { scheduledPrompt } from "./prompt.mjs";
-export function buildRunArgs(job, { defaultModel }) {
+export function buildRunArgs(job, { defaultModel, promptText = job.prompt }) {
   if (job.prompt.trimStart().startsWith("/")) throw new Error("slash commands require agent pi");
   const effectiveModel = job.model ?? defaultModel ?? null;
   const args = ["run", "--standalone", "--auto", "--archived", "--format", "json"];
   if (effectiveModel) args.push("-m", effectiveModel);
-  args.push(scheduledPrompt(job));
+  args.push(scheduledPrompt({ ...job, prompt: promptText }));
   return { args, effectiveModel, isSlashCommand: false };
 }
 export function createLifecycle() {

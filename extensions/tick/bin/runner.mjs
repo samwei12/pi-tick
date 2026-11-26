@@ -14,7 +14,13 @@ import { writeActiveRun, clearActiveRun, readKillRequest, processStart } from ".
 import { runsFile, JOB_LOG_FILES } from "./paths.mjs";
 import { transcriptStartMs } from "./format.mjs";
 import { agentAdapter } from "./agents/index.mjs";
+import { isTaskflowPrompt } from "./agents/pi.mjs";
 import { runCallback } from "./callback.mjs";
+import { runGuard, substituteWhenStdout } from "./guard.mjs";
+import {
+  ISOLATE_WORKTREE, worktreeRoot, worktreeRootCandidates, setupTimeoutSeconds, WORKTREE_RETENTION_DAYS,
+  createWorktree, snapshotUntracked, finalizeWorktree, removeWorktree, cleanupWorktreeLeftovers,
+} from "./worktree.mjs";
 
 export const TRANSCRIPT_RETENTION_DAYS = 7;
 export const TRANSCRIPT_MAX_BYTES_PER_JOB = 500 * 1024 * 1024;
@@ -135,10 +141,15 @@ export function extractStderrSignature(stderrBuf) {
   return null;
 }
 
+// Only meaningful for jobs whose prompt is a taskflow prompt (the caller
+// checks); requires a real failure structure — a "Taskflow ... failed" header
+// line or an explicit Failed at:/Reason:/Error: line — not just the words.
 export function extractTaskflowFailure(text) {
   if (!text || !/taskflow/i.test(text) || !/failed/i.test(text)) return null;
   const error = text.match(/^\s*(?:[-*]\s*)?(?:error|reason|cause):\s*(.+)$/im)?.[1]?.trim();
   const failedAt = text.match(/^\s*(?:[-*]\s*)?(?:failed at|halted at):\s*`?([^`\n]+)`?/im)?.[1]?.trim();
+  const header = /^[\s#*_>-]*taskflow\b[^\n]*\bfailed\b/im.test(text);
+  if (!error && !failedAt && !header) return null;
   return error || (failedAt ? `taskflow failed at ${failedAt}` : "taskflow failed");
 }
 
@@ -157,6 +168,9 @@ const MAX_TIMER_MS = 2147483647;
 // After the child process exits, how long to keep reading its stdout/stderr
 // before giving up on them (a descendant may hold the pipes open) — issue #26.
 export const STREAM_DRAIN_MS = 2000;
+// Longest stdout line (UTF-16 chars) parsed as an event. pi's agent_end /
+// message_end events carry the whole conversation and can exceed 1MB.
+const MAX_LINE_CHARS = 64 * 1024 * 1024;
 const clampDelay = (ms) => Math.min(ms, MAX_TIMER_MS);
 
 function createRunControls(child, { timeoutMs, idleTimeoutMs, killGraceMs }) {
@@ -258,7 +272,7 @@ function buildRunRecord({
   runId, jobId, triggerKind, startedAt, finishedAt,
   code, signal, spawnErr, killReason, transcriptWriteError,
   stderrBuf, finalText, finalError, effectiveModel, lastUsage,
-  transcriptPath, transcriptBytes, agent = "pi",
+  transcriptPath, transcriptBytes, agent = "pi", taskflow = false,
 }) {
   let exitCode = typeof code === "number" ? code : 1;
   let error = null;
@@ -291,7 +305,7 @@ function buildRunRecord({
   } else if (exitCode === 0) {
     // Taskflow failures are reported in pi's final text; a command job's
     // stdout is the script's own business.
-    const taskflowFailure = agent === "pi" ? extractTaskflowFailure(finalText) : null;
+    const taskflowFailure = agent === "pi" && taskflow ? extractTaskflowFailure(finalText) : null;
     if (taskflowFailure) {
       exitCode = 1;
       reason = "taskflow_failed";
@@ -341,7 +355,7 @@ function withCallback(result, callback) {
 // per-job via lastPrunedAt (TRANSCRIPT_PRUNE_THROTTLE_MS) so high-frequency
 // jobs don't pay the readdirSync/statSync cost every run — sweeps stale
 // transcripts/logs for this job.
-async function updateLastRunAndPrune(jobId, record, { transcriptPath, finishedAt, transcriptsDir, logsDir, stderr }) {
+async function updateLastRunAndPrune(jobId, record, { transcriptPath, finishedAt, transcriptsDir, logsDir, stderr, configWorktreeRoot = null }) {
   let pruneOk = false;
   let j = null;
   try {
@@ -349,18 +363,25 @@ async function updateLastRunAndPrune(jobId, record, { transcriptPath, finishedAt
       const cat = loadCatalog();
       j = findJob(cat, jobId);
       if (j) {
-        j.lastRun = {
-          startedAt: record.startedAt,
-          finishedAt: record.finishedAt,
-          exitCode: record.exitCode,
-          reason: record.reason,
-          error: record.error,
-        };
-        if (transcriptPath) j.lastRun.transcriptPath = transcriptPath;
-        if (record.tokens) j.lastRun.tokens = record.tokens;
-        j.lastRun.agent = record.agent;
-        j.lastRun.model = record.model;
-        if (record.finalTextPreview) j.lastRun.finalTextPreview = record.finalTextPreview;
+        if (record.reason === "skipped") {
+          // A guard skip is a fire, but must not replace lastRun: it would
+          // mask a previous failure. doctor/list read lastSkippedAt too.
+          j.lastSkippedAt = record.startedAt;
+        } else {
+          j.lastRun = {
+            startedAt: record.startedAt,
+            finishedAt: record.finishedAt,
+            exitCode: record.exitCode,
+            reason: record.reason,
+            error: record.error,
+          };
+          if (transcriptPath) j.lastRun.transcriptPath = transcriptPath;
+          if (record.tokens) j.lastRun.tokens = record.tokens;
+          j.lastRun.agent = record.agent;
+          j.lastRun.model = record.model;
+          if (record.branch) j.lastRun.branch = record.branch;
+          if (record.finalTextPreview) j.lastRun.finalTextPreview = record.finalTextPreview;
+        }
         j.updatedAt = finishedAt;
 
         const nowMs = Date.now();
@@ -382,22 +403,300 @@ async function updateLastRunAndPrune(jobId, record, { transcriptPath, finishedAt
       try { pruneLogs(jobId, logsDir, { now: pruneNowMs, stderr }); } catch (err) {
         stderr.write(`pi-tick: prune logs failed: ${err.message}\n`);
       }
+      // Worktrees are removed right after each run; only a crashed run leaves
+      // one behind. `tick/*` branches are never pruned.
+      if (j && j.isolate === ISOLATE_WORKTREE) {
+        try {
+          cleanupWorktreeLeftovers(j, worktreeRootCandidates(j, configWorktreeRoot), {
+            olderThanMs: WORKTREE_RETENTION_DAYS * 86400_000, now: pruneNowMs, stderr,
+          });
+        } catch (err) {
+          stderr.write(`pi-tick: prune worktrees failed: ${err.message}\n`);
+        }
+      }
     }
   } catch (err) {
     stderr.write(`pi-tick: lastRun update failed: ${err && err.message ? err.message : err}\n`);
   }
 }
 
+// Records a run that ended before any agent was spawned (guard skip/failure,
+// worktree/setup failure): runs.jsonl, active-run cleanup, job.lastRun. A
+// `callback` factory starts --on-complete once the run is recorded (guard
+// outcomes pass none: no agent ran, nothing to hand over).
+async function recordWithoutAgent(job, record, options, callback = null) {
+  const { transcriptsDir, logsDir, stderr = process.stderr, worktreeDir } = options;
+  try { appendJsonl(runsFile(), record); } catch { /* best effort */ }
+  try { ensureFileMode(runsFile(), 0o600); } catch { /* best effort */ }
+  clearActiveRun(job.id, record.runId);
+  await updateLastRunAndPrune(job.id, record, {
+    transcriptPath: null, finishedAt: record.finishedAt, transcriptsDir, logsDir, stderr, configWorktreeRoot: worktreeDir ?? null,
+  });
+  return withCallback({
+    exitCode: record.exitCode, reason: record.reason, error: record.error,
+    startedAt: record.startedAt, finishedAt: record.finishedAt, runId: record.runId,
+    transcriptPath: null, transcriptBytes: null, tokens: undefined, finalTextPreview: undefined,
+    ...(record.isolate ? { branch: record.branch ?? null, diffstat: record.diffstat ?? null } : {}),
+  }, callback ? callback() : Promise.resolve(null));
+}
+
+// ─── Phase: guard (`--when`) ────────────────────────────────────────────
+// Runs the job's guard before anything else. Resolves to
+//   { run: true, stdout }                     the agent should run, or
+//   { run: false, result }                    `skipped` / `guard_failed` was
+//                                             recorded; `result` is runJob's.
+// While the guard runs the job has an active-run record (its child is the
+// guard), so an overlapping tick is refused and `pi-tick kill` reaches it.
+async function runGuardPhase(job, { runId, startedAt, triggerKind, env, agent, options }) {
+  const { guardSpawnFn } = options;
+  let guardChild = null;
+  let terminated = false;
+  let markFinished;
+  const finished = new Promise((r) => { markFinished = r; });
+  const handle = {
+    terminate: () => {
+      terminated = true;
+      if (guardChild && Number.isInteger(guardChild.pid)) {
+        try { process.kill(-guardChild.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    },
+    finished,
+  };
+  liveRuns.add(handle);
+  syncSignalHandlers();
+  try {
+    const guard = await runGuard(job, {
+      env,
+      spawnFn: guardSpawnFn ?? spawn,
+      onSpawn: (child) => {
+        guardChild = child;
+        if (!Number.isInteger(child.pid)) return;
+        try {
+          writeActiveRun(job.id, {
+            jobId: job.id, runId, startedAt, pid: process.pid, childPid: child.pid,
+            pidStart: processStart(process.pid), childStart: processStart(child.pid),
+          });
+        } catch { /* best effort */ }
+      },
+    });
+    if (guard.outcome === "pass") return { run: true, stdout: guard.stdout };
+
+    const killed = readKillRequest(job.id, runId) !== null;
+    const finishedAt = new Date().toISOString();
+    const skipped = guard.outcome === "skip";
+    const record = {
+      runId, jobId: job.id, triggerKind, startedAt, finishedAt,
+      exitCode: skipped ? 0 : 1,
+      reason: skipped ? "skipped" : "guard_failed",
+      error: skipped ? null : (terminated ? "guard terminated" : killed ? "guard killed" : guard.error),
+      agent,
+      model: null,
+    };
+    return { run: false, result: await recordWithoutAgent(job, record, options) };
+  } finally {
+    // Idempotent: also covers the pass path, where the agent's own active
+    // record (same runId) replaces this one.
+    clearActiveRun(job.id, runId);
+    liveRuns.delete(handle);
+    syncSignalHandlers();
+    markFinished();
+  }
+}
+
+// ─── Phase: worktree isolation (`--isolate worktree`) ───────────────────
+// Runs after the guard (skipped/guard_failed runs never create a worktree):
+// resolves --base to a sha, creates a detached worktree for this run, then
+// runs the job's --setup command in it. Resolves to
+//   { ok: true, wt, excludes }   the agent runs in wt.cwd, or
+//   { ok: false, result }        `worktree_failed` / `setup_failed` was
+//                                recorded and the worktree removed.
+// The setup child is the run's active child (like the guard's), so
+// `pi-tick kill` reaches it; a runner SIGTERM kills it and the failure is
+// recorded before the process exits.
+async function runIsolationPhase(job, { runId, startedAt, triggerKind, env, agent, options, whenStdout }) {
+  const { guardSpawnFn, stderr = process.stderr, worktreeDir: configRoot = null } = options;
+  const root = worktreeRoot(job, configRoot);
+  let setupChild = null;
+  let terminated = false;
+  let markFinished;
+  const finished = new Promise((r) => { markFinished = r; });
+  const handle = {
+    terminate: () => {
+      terminated = true;
+      if (setupChild && Number.isInteger(setupChild.pid)) {
+        try { process.kill(-setupChild.pid, "SIGKILL"); } catch { /* already gone */ }
+      }
+    },
+    finished,
+  };
+  liveRuns.add(handle);
+  syncSignalHandlers();
+  let wt = null;
+  let baseSha = null;
+  const fail = async (reason, error) => {
+    if (wt && wt.ok) await removeWorktree(job.cwd, wt.dir);
+    const record = {
+      runId, jobId: job.id, triggerKind, startedAt, finishedAt: new Date().toISOString(),
+      exitCode: 1, reason, error: String(error).slice(0, 200), agent, model: null,
+      isolate: ISOLATE_WORKTREE, baseRef: job.base ?? null, baseSha, branch: null, diffstat: null,
+    };
+    const extraEnv = isolationEnv(job, wt && wt.ok ? wt.dir : null);
+    return { ok: false, result: await recordWithoutAgent(job, record, options, () => runCallback(job, record, { logsDir: options.logsDir, stderr, whenStdout, extraEnv })) };
+  };
+  try {
+    wt = await createWorktree(job, { runId, root });
+    baseSha = wt.baseSha ?? null;
+    if (!wt.ok) return await fail("worktree_failed", wt.error);
+
+    const excludes = [];
+    if (job.setup) {
+      if (terminated) return await fail("setup_failed", "setup terminated");
+      const setupEnv = { ...env, ...isolationEnv(job, wt.dir), PWD: wt.cwd };
+      const setup = await runGuard(job, {
+        command: job.setup, cwd: wt.cwd, label: "setup", exit1Skips: false,
+        timeoutMs: setupTimeoutSeconds(job) * 1000,
+        env: setupEnv,
+        spawnFn: guardSpawnFn ?? spawn,
+        onSpawn: (child) => {
+          setupChild = child;
+          if (!Number.isInteger(child.pid)) return;
+          try {
+            writeActiveRun(job.id, {
+              jobId: job.id, runId, startedAt, pid: process.pid, childPid: child.pid,
+              pidStart: processStart(process.pid), childStart: processStart(child.pid),
+            });
+          } catch { /* best effort */ }
+        },
+      });
+      if (setup.outcome !== "pass") {
+        const killed = readKillRequest(job.id, runId) !== null;
+        return await fail("setup_failed", terminated ? "setup terminated" : killed ? "setup killed" : setup.error);
+      }
+      // What setup left behind (node_modules, a copied .env) is not the
+      // run's work: keep it out of the commit.
+      excludes.push(...await snapshotUntracked(wt.dir));
+    }
+    if (terminated) return await fail("setup_failed", "terminated before the agent started");
+    return { ok: true, wt, excludes };
+  } catch (err) {
+    return await fail("worktree_failed", err && err.message ? err.message : err);
+  } finally {
+    clearActiveRun(job.id, runId);
+    liveRuns.delete(handle);
+    syncSignalHandlers();
+    markFinished();
+  }
+}
+
+// Env of everything that runs for an isolated job: where its worktree is and
+// where the job's own checkout is.
+function isolationEnv(job, worktreeDir) {
+  return worktreeDir ? { PI_TICK_WORKTREE: worktreeDir, PI_TICK_SOURCE_CWD: job.cwd } : {};
+}
+
+// Commits the run's work to a branch and removes the worktree; the outcome is
+// stored on `record` (always the same fields, so a run's record says what
+// happened to its worktree). Never throws: a failure here is `worktreeError`,
+// and the run record is still written. When the work could not be saved the
+// worktree is kept (its path is in the error) rather than lost.
+async function finalizeIsolation(job, iso, record, { runId, stderr }) {
+  let fin;
+  try {
+    fin = await finalizeWorktree(job, { dir: iso.wt.dir, baseSha: iso.wt.baseSha, runId, reason: record.reason, excludes: iso.excludes });
+  } catch (err) {
+    fin = { branch: null, diffstat: null, error: err && err.message ? err.message : String(err), keep: true };
+  }
+  let error = fin.error;
+  if (fin.keep) {
+    error = `${error}; worktree kept at ${iso.wt.dir}`;
+  } else {
+    try {
+      if (!await removeWorktree(job.cwd, iso.wt.dir)) error = `${error ? `${error}; ` : ""}worktree not removed: ${iso.wt.dir}`;
+    } catch (err) {
+      error = `${error ? `${error}; ` : ""}worktree not removed: ${err && err.message ? err.message : err}`;
+    }
+  }
+  record.isolate = ISOLATE_WORKTREE;
+  record.baseRef = job.base ?? null;
+  record.baseSha = iso.wt.baseSha;
+  record.branch = fin.branch;
+  record.diffstat = fin.diffstat;
+  if (error) {
+    record.worktreeError = error.slice(0, 500);
+    stderr.write(`pi-tick: worktree: ${record.worktreeError}\n`);
+  }
+}
+
+// Keeps the runner-level termination handlers installed for the whole of a
+// run. Each phase (guard, isolation, agent) registers its own handle, but
+// removes it when it ends; between two phases (and between spawning the agent
+// and registering its handle, which waits on synchronous `ps` calls) no handle
+// would exist, handlers would be uninstalled, and a SIGTERM landing there
+// would kill the runner by the default action instead of recording the run as
+// `terminated`. The hold never delays exit itself: the phase handles do that.
 export async function runJob(job, trigger, options) {
+  const hold = { terminate() {}, finished: Promise.resolve() };
+  liveRuns.add(hold);
+  syncSignalHandlers();
+  try {
+    return await runJobInner(job, trigger, options);
+  } finally {
+    liveRuns.delete(hold);
+    syncSignalHandlers();
+  }
+}
+
+async function runJobInner(job, trigger, options) {
   const { piPath, transcriptsDir, logsDir, spawnFn = spawn, stderr = process.stderr, envPath, defaultModel } = options;
   const drainMs = Number.isFinite(options.drainMs) ? options.drainMs : STREAM_DRAIN_MS;
 
   const adapter = agentAdapter(job.agent);
-  const { isSlashCommand, args, effectiveModel } = adapter.plan(job, { defaultModel });
-  const executable = options.agentPath ?? (adapter.id === "pi" ? piPath : adapter.resolve(job));
-
   const startedAt = new Date().toISOString();
   const runId = randomBytes(4).toString("hex");
+  const triggerKind = trigger || "external";
+
+  // PWD matches cwd so shells and tools that trust $PWD see the job's directory.
+  const env = { ...process.env, PWD: job.cwd, CONTEXT_MODE_BRIDGE_DEPTH: process.env.CONTEXT_MODE_BRIDGE_DEPTH || "1" };
+  if (envPath) env.PATH = envPath;
+  delete env.PI_TICK_WHEN_STDOUT;
+  delete env.PI_TICK_WORKTREE;
+  delete env.PI_TICK_SOURCE_CWD;
+
+  // --when guard (skipped by `run --manual --no-when`): exit 0 runs the
+  // agent with the guard's stdout; anything else ends the run here, before a
+  // transcript is opened or an agent is spawned.
+  let whenStdout = null;
+  if (job.when && !options.skipGuard) {
+    const phase = await runGuardPhase(job, { runId, startedAt, triggerKind, env, agent: adapter.id, options });
+    if (!phase.run) return phase.result;
+    whenStdout = phase.stdout;
+  }
+  if (whenStdout !== null) env.PI_TICK_WHEN_STDOUT = whenStdout;
+  // Model-agent prompts get {{when.stdout}} filled in (empty without a guard).
+  // Command jobs run the prompt as shell text, so there it is only in the env var.
+  // The run mode (slash command / taskflow) is classified from the original
+  // job.prompt; the substituted text is only what gets sent.
+  const promptText = adapter.id !== "command" ? substituteWhenStdout(job.prompt, whenStdout ?? "") : job.prompt;
+
+  const { isSlashCommand, args, effectiveModel } = adapter.plan(job, { defaultModel, promptText });
+  const isTaskflow = adapter.id === "pi" && isTaskflowPrompt(job.prompt);
+  const executable = options.agentPath ?? (adapter.id === "pi" ? piPath : adapter.resolve(job));
+
+  // --isolate worktree: after the guard (a skipped run costs nothing), a
+  // fresh detached worktree of --base plus the optional --setup command. The
+  // agent then runs there; see finalizeIsolation for what happens after.
+  let iso = null;
+  let runCwd = job.cwd;
+  if (job.isolate === ISOLATE_WORKTREE) {
+    const phase = await runIsolationPhase(job, { runId, startedAt, triggerKind, env, agent: adapter.id, options, whenStdout });
+    if (!phase.ok) return phase.result;
+    iso = phase;
+    runCwd = phase.wt.cwd;
+    env.PWD = runCwd;
+    Object.assign(env, isolationEnv(job, phase.wt.dir));
+  }
+  const isoEnv = iso ? isolationEnv(job, iso.wt.dir) : {};
+  const configWorktreeRoot = options.worktreeDir ?? null;
 
   let transcriptStream = null;
   let transcriptPath = null;
@@ -416,17 +715,11 @@ export async function runJob(job, trigger, options) {
     stderr.write(`pi-tick: cannot open transcript ${transcriptPath || "(unknown)"}: ${err.message}\n`);
   }
 
-  const triggerKind = trigger || "external";
-
-  // PWD matches cwd so shells and tools that trust $PWD see the job's directory.
-  const env = { ...process.env, PWD: job.cwd, CONTEXT_MODE_BRIDGE_DEPTH: process.env.CONTEXT_MODE_BRIDGE_DEPTH || "1" };
-  if (envPath) env.PATH = envPath;
-
   let child;
   try {
     // Execute Pi directly so the OS handles shell wrappers, shebangs, and binaries.
     child = spawnFn(executable, args, {
-      cwd: job.cwd,
+      cwd: runCwd,
       stdio: [isSlashCommand ? "pipe" : "ignore", "pipe", "pipe"],
       env,
       // detached makes the child its own process-group leader, so /tick
@@ -443,14 +736,15 @@ export async function runJob(job, trigger, options) {
       spawnErr: err, stderrBuf: "", finalText: "", effectiveModel, agent: adapter.id,
       transcriptPath: existingTranscriptPath, transcriptBytes: existingTranscriptPath ? 0 : null,
     });
+    if (iso) await finalizeIsolation(job, iso, record, { runId, stderr });
     try { appendJsonl(runsFile(), record); } catch { /* best effort */ }
     try { ensureFileMode(runsFile(), 0o600); } catch { /* best effort */ }
     await updateLastRunAndPrune(job.id, record, {
-      transcriptPath: existingTranscriptPath, finishedAt, transcriptsDir, logsDir, stderr,
+      transcriptPath: existingTranscriptPath, finishedAt, transcriptsDir, logsDir, stderr, configWorktreeRoot,
     });
     return withCallback(
       { ...record, transcriptPath: existingTranscriptPath, transcriptBytes: existingTranscriptPath ? 0 : null },
-      runCallback(job, record, { logsDir, stderr }),
+      runCallback(job, record, { logsDir, stderr, whenStdout, extraEnv: isoEnv }),
     );
   }
 
@@ -482,13 +776,14 @@ export async function runJob(job, trigger, options) {
   const rpc = adapter.lifecycle({ isSlashCommand, child });
   // Keep RPC stdin open until the assistant turn finishes (see
   // createRpcLifecycle in agents/pi.mjs for why).
-  rpc.writePrompt(job.prompt);
+  rpc.writePrompt(promptText);
 
   // Issue #48 — trigger is always passed explicitly by callers now (cmdRun
   // reads --manual, not process.env). "external" only covers direct
   // runJob() callers (tests) that don't pass a trigger at all.
   let spawnErr = null;
   let lineBuf = "";
+  let lineOverflow = false; // current line exceeded MAX_LINE_CHARS: dropping the rest of it
 
   const controls = createRunControls(child, {
     timeoutMs: Number.isFinite(job.timeoutMs) ? job.timeoutMs : RUNTIME_DEFAULTS.timeoutMs,
@@ -496,6 +791,17 @@ export async function runJob(job, trigger, options) {
     killGraceMs: Number.isFinite(job.killGraceMs) ? job.killGraceMs : RUNTIME_DEFAULTS.killGraceMs,
   });
   const maxOutputBytes = Number.isFinite(job.maxOutputBytes) ? job.maxOutputBytes : RUNTIME_DEFAULTS.maxOutputBytes;
+
+  // A line past MAX_LINE_CHARS can't be parsed within bounded memory: drop it,
+  // but an agent_end (the end-of-turn marker) is recognised from its head so
+  // RPC stdin still gets closed instead of the job hanging to the wall timeout.
+  // Starts mid-line when called from the streaming path; the rest of the line
+  // is skipped until its newline (lineOverflow).
+  const noteOverflow = (head) => {
+    if (/^\s*\{\s*"type"\s*:\s*"agent_end"/.test(head.slice(0, 256))) rpc.handleLine('{"type":"agent_end"}');
+    lineOverflow = true;
+    lineBuf = "";
+  };
 
   const outputBudget = { bytes: 0 };
   const stderrDecoder = new StringDecoder("utf8");
@@ -517,13 +823,23 @@ export async function runJob(job, trigger, options) {
     if (s.length > 0 && transcriptStream && !transcriptWriteError) {
       transcriptStream.write(s);
     }
-    lineBuf = (lineBuf + s).slice(-1048576); // Cap line buffer to 1MB
+    let rest = s;
     let nlIdx;
-    while ((nlIdx = lineBuf.indexOf("\n")) !== -1) {
-      const line = lineBuf.slice(0, nlIdx);
-      lineBuf = lineBuf.slice(nlIdx + 1);
+    // Only the new chunk is scanned for newlines (rescanning the accumulated
+    // line each time is quadratic for a multi-MB line).
+    while ((nlIdx = rest.indexOf("\n")) !== -1) {
+      const piece = rest.slice(0, nlIdx);
+      rest = rest.slice(nlIdx + 1);
+      if (lineOverflow) { lineOverflow = false; lineBuf = ""; continue; }
+      const line = lineBuf + piece;
+      lineBuf = "";
+      if (line.length > MAX_LINE_CHARS) { noteOverflow(line); lineOverflow = false; continue; }
       if (!line.trim()) continue;
       rpc.handleLine(line);
+    }
+    if (rest && !lineOverflow) {
+      lineBuf += rest;
+      if (lineBuf.length > MAX_LINE_CHARS) noteOverflow(lineBuf);
     }
     if (chunk.length > 0) controls.resetIdleTimer();
   });
@@ -536,7 +852,10 @@ export async function runJob(job, trigger, options) {
   // written, so a SIGTERM handler can wait for it before exiting.
   let markFinished;
   const finished = new Promise((r) => { markFinished = r; });
-  const handle = { terminate: () => controls.killChild("terminated"), finished };
+  // A signal arriving after the child exited (stream drain, catalog-lock wait)
+  // must not signal a reaped pid or relabel a clean exit as terminated.
+  let childDone = false;
+  const handle = { terminate: () => { if (!childDone) controls.killChild("terminated"); }, finished };
   liveRuns.add(handle);
   syncSignalHandlers();
 
@@ -551,6 +870,7 @@ export async function runJob(job, trigger, options) {
     const finalize = async (code, signal) => {
       if (finalized) return;
       finalized = true;
+      childDone = true;
       if (drainTimer) { clearTimeout(drainTimer); drainTimer = null; }
       const exitedAt = exitInfo ? exitInfo.at : Date.now();
       // Stop reading: a lingering descendant must not keep the runner alive.
@@ -564,7 +884,8 @@ export async function runJob(job, trigger, options) {
 
       // Flush the decoder and parse a final line lacking a trailing newline.
       lineBuf += stdoutDecoder.end();
-      if (lineBuf.trim()) rpc.handleLine(lineBuf);
+      if (lineBuf.length > MAX_LINE_CHARS) noteOverflow(lineBuf);
+      else if (!lineOverflow && lineBuf.trim()) rpc.handleLine(lineBuf);
       lineBuf = "";
 
       if (transcriptStream) {
@@ -593,14 +914,18 @@ export async function runJob(job, trigger, options) {
         runId, jobId: job.id, triggerKind, startedAt, finishedAt,
         code, signal, spawnErr, killReason, transcriptWriteError,
         stderrBuf, finalText: rpc.getFinalText(), finalError: rpc.getFinalError(), effectiveModel, lastUsage: rpc.getLastUsage(),
-        transcriptPath, transcriptBytes, agent: adapter.id,
+        transcriptPath, transcriptBytes, agent: adapter.id, taskflow: isTaskflow,
       });
+
+      // Commit what the agent left to a branch and remove the worktree before
+      // the record is written, so the record (and --on-complete) carry it.
+      if (iso) await finalizeIsolation(job, iso, record, { runId, stderr });
 
       try { appendJsonl(runsFile(), record); } catch { /* best effort */ }
       try { ensureFileMode(runsFile(), 0o600); } catch { /* best effort */ }
       clearActiveRun(job.id, runId);
 
-      await updateLastRunAndPrune(job.id, record, { transcriptPath, finishedAt, transcriptsDir, logsDir, stderr });
+      await updateLastRunAndPrune(job.id, record, { transcriptPath, finishedAt, transcriptsDir, logsDir, stderr, configWorktreeRoot });
 
       liveRuns.delete(handle);
       syncSignalHandlers();
@@ -620,7 +945,8 @@ export async function runJob(job, trigger, options) {
         transcriptBytes,
         tokens: record.tokens,
         finalTextPreview: record.finalTextPreview,
-      }, runCallback(job, record, { logsDir, stderr })));
+        ...(iso ? { branch: record.branch, diffstat: record.diffstat } : {}),
+      }, runCallback(job, record, { logsDir, stderr, whenStdout, extraEnv: isoEnv })));
     };
 
     child.on("error", (err) => {
@@ -633,6 +959,7 @@ export async function runJob(job, trigger, options) {
     // timers now, give the pipes a short drain window, then finalize.
     child.on("exit", (code, signal) => {
       exitInfo = { code, signal, at: Date.now() };
+      childDone = true;
       controls.onChildExit();
       if (!finalized && !drainTimer) {
         drainTimer = setTimeout(() => finalize(code, signal), drainMs);
@@ -645,7 +972,7 @@ export async function runJob(job, trigger, options) {
 // ─── Runner-level termination (CLI entry only) ──────────────────────────
 // `pi-tick run` as a standalone process must not orphan the detached pi
 // child (and leave a stale active file) when launchd/cron/the user sends the
-// runner SIGTERM/SIGINT. The signal handlers are process-global, so they are
+// runner SIGTERM/SIGINT/SIGHUP/SIGQUIT. The signal handlers are process-global, so they are
 // opt-in: only the CLI entry (pi-tick.mjs) calls enableTerminationHandling().
 // When runJob runs in-process inside the user's pi session (the extension),
 // nothing is enabled and the session's own signal handling is untouched.
@@ -656,23 +983,28 @@ let terminationEnabled = false;
 let terminating = false;
 let installedHandlers = null;
 
+// 128 + signal number. SIGHUP (terminal closed on `run --manual`) and SIGQUIT
+// must also stop the detached child, or it would outlive the runner unlimited.
+const TERMINATION_EXIT_CODES = { SIGHUP: 129, SIGINT: 130, SIGQUIT: 131, SIGTERM: 143 };
+
 function onTerminationSignal(sig) {
   if (terminating) return;
   terminating = true;
   for (const h of [...liveRuns]) h.terminate();
   Promise.all([...liveRuns].map((h) => h.finished)).finally(() => {
-    process.exit(sig === "SIGINT" ? 130 : 143);
+    process.exit(TERMINATION_EXIT_CODES[sig] ?? 143);
   });
 }
 
 function syncSignalHandlers() {
   const want = terminationEnabled && liveRuns.size > 0;
   if (want && !installedHandlers) {
-    installedHandlers = { SIGTERM: () => onTerminationSignal("SIGTERM"), SIGINT: () => onTerminationSignal("SIGINT") };
+    installedHandlers = Object.fromEntries(Object.keys(TERMINATION_EXIT_CODES).map((sig) => [sig, () => onTerminationSignal(sig)]));
     for (const [sig, fn] of Object.entries(installedHandlers)) process.on(sig, fn);
   } else if (!want && installedHandlers) {
     for (const [sig, fn] of Object.entries(installedHandlers)) process.removeListener(sig, fn);
     installedHandlers = null;
+    terminating = false; // every run is done; a later run may be terminated again
   }
 }
 
