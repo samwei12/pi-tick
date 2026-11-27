@@ -140,13 +140,16 @@ test("runner: pi exits 0 with a background process holding stdout -> recorded su
   try {
     const before = runs().length;
     const t0 = Date.now();
-    // wall timeout shorter than the drain window: must NOT become `timeout`
+    // wall timeout shorter than the drain window: must NOT become `timeout`.
+    // Budgets are generous: on macOS with endpoint security, a freshly
+    // written stub's first exec can take hundreds of ms (scan-on-first-exec),
+    // and more under full-suite load.
     const rec = await withTimeout(
-      runner.runJob(job("drain", { timeoutMs: 1500 }), "manual", baseOpts({ piPath: stub.script, drainMs: 2500 })), 10000, "runJob");
+      runner.runJob(job("drain", { timeoutMs: 4000 }), "manual", baseOpts({ piPath: stub.script, drainMs: 6000 })), 15000, "runJob");
     desc = stub.descPid();
     assert.equal(rec.reason, "exit_code");
     assert.equal(rec.exitCode, 0);
-    assert.ok(Date.now() - t0 < 8000, `took ${Date.now() - t0}ms; must not wait for the 30s descendant`);
+    assert.ok(Date.now() - t0 < 12000, `took ${Date.now() - t0}ms; must not wait for the 30s descendant`);
     assert.ok(alive(desc!), "descendant still running (we did not wait for it)");
     reap(desc);
     await sleep(300);

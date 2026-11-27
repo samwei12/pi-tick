@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, utimesSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, mkdirSync, existsSync, utimesSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runJob, pruneLogs } from "../extensions/tick/bin/runner.mjs";
@@ -84,8 +85,20 @@ test("on-complete: a callback that outlives the timeout is killed with its proce
   const { dir, logsDir } = setup("slow");
   const child = join(dir, "grandchild.pid");
   const cb = script(dir, "cb.sh", `sleep 30 & echo $! > ${child}; wait`);
+  // Warm the script's first exec outside the measured budget: macOS endpoint
+  // security scans a freshly written file on first exec (hundreds of ms, and
+  // seconds under full-suite load), which would otherwise consume the whole
+  // timeout before the script even starts. Re-execs of the same file are fast.
+  {
+    const warm = spawn(cb, [], { cwd: dir, detached: true, stdio: "ignore" });
+    const end = Date.now() + 15000;
+    while (!existsSync(child) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    try { process.kill(-warm.pid!, "SIGKILL"); } catch { /* already gone */ }
+    assert.ok(existsSync(child), "warm-up exec ran the script");
+    rmSync(child, { force: true });
+  }
   const status = await runCallback({ id: "slow", cwd: dir, onComplete: cb }, { runId: "r1", reason: "exit_code", exitCode: 0 },
-    { logsDir, stderr: quiet, timeoutMs: 300 });
+    { logsDir, stderr: quiet, timeoutMs: 2000 });
   assert.equal(status, "timeout");
   const pid = Number(readFileSync(child, "utf8"));
   await new Promise((r) => setTimeout(r, 100));
