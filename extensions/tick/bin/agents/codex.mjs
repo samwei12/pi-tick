@@ -20,14 +20,14 @@ export function parseModel(spec) {
 // runs out of the session store (the codex analogue of pi's --no-session);
 // --skip-git-repo-check lets a job run in a directory that is not a checkout,
 // and --color never keeps ANSI escapes out of the transcript.
-export function buildRunArgs(job, { defaultModel }) {
+export function buildRunArgs(job, { defaultModel, promptText = job.prompt }) {
   if (job.prompt.trimStart().startsWith("/")) throw new Error("slash commands require agent pi");
   const effectiveModel = job.model ?? defaultModel ?? null;
   const { model, effort } = parseModel(effectiveModel);
   const args = ["exec", "--json", "--ephemeral", "--skip-git-repo-check", "--color", "never"];
   if (model) args.push("-m", model);
   if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
-  args.push(scheduledPrompt(job));
+  args.push(scheduledPrompt({ ...job, prompt: promptText }));
   return { args, effectiveModel, isSlashCommand: false };
 }
 

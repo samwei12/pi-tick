@@ -10,13 +10,12 @@
 // memory.
 
 import { isAbsolute } from "node:path";
-import { statSync, accessSync, constants as fsConstants } from "node:fs";
 import { agentAdapter } from "../agents/index.mjs";
-import { ensureDataDirs, loadCatalog, saveCatalog, findJob, withCatalogLock } from "../catalog.mjs";
+import { ensureDataDirs, loadCatalog, saveCatalog, findJob, findJobIgnoreCase, withCatalogLock } from "../catalog.mjs";
 import { parseFlags, flagString, flagOptionalString, flagOptionalU32 } from "../argv.mjs";
 import { fail } from "../errors.mjs";
 import { PiTickError } from "../catalog.mjs";
-import { validateId, validatePrompt, validateCwd } from "../validate.mjs";
+import { validateId, validatePrompt, validateCwd, validateExecutable, validateWhen, parseWhenTimeout, validateIsolation } from "../validate.mjs";
 import { buildSchedule, KIND_INTERVAL, KIND_DAILY, KIND_WEEKLY, KIND_ONCE, KIND_CRON } from "../schedule.mjs";
 import { cmdEnableInternal } from "./enable.mjs";
 
@@ -47,16 +46,15 @@ export function scheduleOptsFromScheduleValue(kind, scheduleValue) {
   return opts;
 }
 
-// The callback only runs after a job fires, so catch a typo or a missing
-// chmod +x at add time instead of in logs/<id>.callback.log hours later.
-function validateExecutable(path) {
-  let st;
-  try { st = statSync(path); } catch {
-    fail(`--on-complete: ${path} does not exist`, 2);
+// Fails when `id` is taken, exactly or differing only by case (macOS APFS is
+// case-insensitive, so such ids would share plist/log/active-run paths).
+function assertIdFree(catalog, id) {
+  if (findJob(catalog, id)) {
+    fail(`job '${id}' already exists; use 'pi-tick delete' first`, 4);
   }
-  if (!st.isFile()) fail(`--on-complete: ${path} is not a file`, 2);
-  try { accessSync(path, fsConstants.X_OK); } catch {
-    fail(`--on-complete: ${path} is not executable`, 2);
+  const clash = findJobIgnoreCase(catalog, id);
+  if (clash) {
+    fail(`job '${id}' conflicts with existing job '${clash.id}' (ids are case-insensitive: they share files on macOS); pick another id`, 4);
   }
 }
 
@@ -82,6 +80,14 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
     fail(`--on-complete must be an absolute path to an executable`, 2);
   }
   if (onComplete !== null) validateExecutable(onComplete);
+  const when = params.when == null ? null : params.when;
+  if (when !== null) validateWhen(when);
+  if (params.whenTimeout != null && when === null) fail(`--when-timeout requires --when`, 2);
+  const whenTimeout = params.whenTimeout == null ? null : parseWhenTimeout(params.whenTimeout);
+  const isolation = validateIsolation({
+    isolate: params.isolate, base: params.base, worktreeDir: params.worktreeDir,
+    setup: params.setup, setupTimeout: params.setupTimeout, cwd, jobId: id,
+  });
 
   // Runtime controls arrive as plain numbers here (CLI flags are parsed by
   // the caller, the tool's params are already numbers) — reuse
@@ -104,10 +110,7 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
   // fast-fail duplicate. We re-check under the lock below.
   ensureDataDirs();
   {
-    const pre = loadCatalog();
-    if (findJob(pre, id)) {
-      fail(`job '${id}' already exists; use 'pi-tick delete' first`, 4);
-    }
+    assertIdFree(loadCatalog(), id);
   }
 
   const now = new Date().toISOString();
@@ -121,6 +124,9 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
     model,
     ...(agent !== "pi" ? { agent } : {}),
     ...(onComplete ? { onComplete } : {}),
+    ...(when !== null ? { when } : {}),
+    ...(whenTimeout !== null ? { whenTimeout } : {}),
+    ...isolation,
     piPath: null,
     nodePath: null,
     createdAt: now,
@@ -141,9 +147,7 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
     const catalog = loadCatalog();
     // Re-check under the lock: another process may have raced between
     // the pre-check and the wrap.
-    if (findJob(catalog, id)) {
-      fail(`job '${id}' already exists; use 'pi-tick delete' first`, 4);
-    }
+    assertIdFree(catalog, id);
     catalog.jobs.push(job);
     saveCatalog(catalog);
   });
@@ -201,6 +205,15 @@ export async function cmdAdd(argv, { stdout = process.stdout, stderr = process.s
   const model = flagOptionalString(flags, "model");
   const agent = flagOptionalString(flags, "agent");
   const onComplete = flagOptionalString(flags, "on-complete");
+  const when = flagOptionalString(flags, "when");
+  // A bare `--when-timeout` is `true`; createTick's parseWhenTimeout rejects it.
+  const whenTimeout = flags["when-timeout"];
+  const isolate = flagOptionalString(flags, "isolate");
+  const base = flagOptionalString(flags, "base");
+  const worktreeDir = flagOptionalString(flags, "worktree-dir");
+  const setup = flagOptionalString(flags, "setup");
+  // Bare `--setup-timeout` is `true`; validateIsolation rejects it.
+  const setupTimeout = flags["setup-timeout"];
   // A bare value flag becomes `true`, which downstream validators would
   // coerce (Number(true) === 1) or stringify; reject it up front.
   for (const name of ["minutes", "seconds", "offset-minutes", "offset-seconds", "time", "days", "at", "cron"]) {
@@ -215,10 +228,18 @@ export async function cmdAdd(argv, { stdout = process.stdout, stderr = process.s
     scheduleOpts: flags,
     enabled,
     model,
-    // CLI-only: the tick_create tool never passes command or onComplete
-    // (see agents/command.mjs and callback.mjs).
+    // CLI-only: the tick_create tool never passes command, onComplete,
+    // when or isolation (see agents/command.mjs, callback.mjs, guard.mjs
+    // and worktree.mjs).
     agent,
     onComplete,
+    when,
+    whenTimeout,
+    isolate,
+    base,
+    worktreeDir,
+    setup,
+    setupTimeout,
     // Raw flag values (string, `true` for a bare flag, or undefined) —
     // createTick is the single place that runs them through
     // flagOptionalU32's validation, for both this CLI path and the tool.

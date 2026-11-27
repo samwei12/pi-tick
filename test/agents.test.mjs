@@ -136,3 +136,37 @@ test("command jobs reject a model", async () => {
   await assert.rejects(createTick({ jobId: "cmd2", prompt: "/bin/true", cwd: tmpdir(), agent: "command",
     model: "x", scheduleKind: "daily", scheduleOpts: { time: "09:00" } }, { stdout: { write() {} } }), /take no --model/);
 });
+
+test("OpenCode and Codex substitute {{when.stdout}} without letting guard output trigger slash checks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tick-agents-when-"));
+  process.env.PI_TICK_DATA_DIR = dir;
+  const quiet = { write() {} };
+  for (const agent of ["opencode", "codex"]) {
+    const exe = join(dir, agent);
+    const events = agent === "opencode"
+      ? [{ type: "text", part: { text: "OK" } }, { type: "step_finish", part: { reason: "stop" } }]
+      : [{ type: "item.completed", item: { type: "agent_message", text: "OK" } },
+         { type: "turn.completed", usage: { input_tokens: 5, output_tokens: 2 } }];
+    writeFileSync(exe, `#!${process.execPath}\nimport { writeFileSync } from 'node:fs';
+writeFileSync(${JSON.stringify(join(dir, `${agent}-args.json`))}, JSON.stringify({ args: process.argv.slice(2), whenEnv: process.env.PI_TICK_WHEN_STDOUT }));
+${events.map(e => `console.log(${JSON.stringify(JSON.stringify(e))});`).join("\n")}
+`, { mode: 0o755 });
+    const job = await createTick({
+      jobId: `${agent}-when`,
+      prompt: "{{when.stdout}}",
+      when: `echo '/not-a-slash-cmd'`,
+      cwd: dir,
+      agent,
+      scheduleKind: "daily",
+      scheduleOpts: { time: "09:00" },
+    }, { stdout: quiet });
+    const options = { agentPath: exe, piPath: exe, transcriptsDir: join(dir, "runs"), logsDir: join(dir, "logs"), stderr: quiet };
+    mkdirSync(options.logsDir, { recursive: true });
+    const res = await runJob(job, "manual", options);
+    assert.equal(res.exitCode, 0, res.error ?? "run failed");
+    const observed = JSON.parse(readFileSync(join(dir, `${agent}-args.json`), "utf8"));
+    assert.equal(observed.whenEnv, "/not-a-slash-cmd");
+    assert.match(observed.args.at(-1), /already authorized unattended/);
+    assert.match(observed.args.at(-1), /\/not-a-slash-cmd$/);
+  }
+});
