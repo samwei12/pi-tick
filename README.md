@@ -572,8 +572,9 @@ Feb 31) are rejected at add time.
 Day-of-month / day-of-week follow standard (Vixie) cron semantics: when
 **both** fields are restricted (neither starts with `*`), a day matches when
 **either** matches — `0 9 13 * 5` fires on the 13th **and** every Friday.
-When one starts with `*` (including `*/n`), only the other field applies:
-`0 9 */2 * 5` fires every Friday, not "odd days AND Friday".
+When one starts with `*` (including `*/n`), the two fields are **ANDed**:
+a plain `*` matches every day, but `*/n` keeps its stepped values, so
+`0 9 */2 * 5` fires on odd-numbered Fridays only.
 
 On launchd the expression expands to `StartCalendarInterval` entries
 (`0 8-22 * * 1-5` → 5 weekdays × 15 hours = 75 dicts); full-range fields

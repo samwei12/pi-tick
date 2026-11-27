@@ -9,10 +9,12 @@
 // Day semantics follow Vixie cron: when BOTH day-of-month and day-of-week
 // are restricted (neither field starts with `*`), a day matches when EITHER
 // field matches (OR). When at least one starts with `*` — including `*/n` —
-// only the restricted field applies and the star-like field is ignored
-// entirely: `0 9 */2 * 5` fires every Friday, not "odd days AND Friday".
+// the two day bitmaps are ANDed: a plain `*` bitmap is full (so only the
+// other field restricts), but `*/n` keeps its stepped bitmap, so
+// `0 9 */2 * 5` fires on odd-numbered Fridays only (cronie cron.c:
+// DOM_STAR || DOW_STAR ? dom && dow : dom || dow).
 // launchd has no OR within one StartCalendarInterval dict, so the OR case
-// expands to two dict groups.
+// expands to two dict groups; the AND case fits one group (dict keys AND).
 //
 // This module is the single shared interpretation used by the launchd
 // backend (calendar dicts), the cron backend (expression passthrough), and
@@ -38,7 +40,8 @@ const ITEM_REGEX = /^(\*|\d+(?:-\d+)?)(?:\/(\d+))?$/;
 
 function parseField(text, spec, expr) {
   // Vixie cron sets DOM_STAR/DOW_STAR from the field's first character, so
-  // `*/2` counts as a star for the OR decision even though it is restricted.
+  // `*/2` counts as a star for the AND/OR decision even though its bitmap
+  // is restricted.
   const star = text.startsWith("*");
   const values = new Set();
   for (const item of text.split(",")) {
@@ -118,17 +121,18 @@ export function cronCalendarDicts(p) {
   const hourVals = p.hoursFull ? [null] : p.hours;
   const minuteVals = p.minutesFull ? [null] : p.minutes;
 
-  // Day groups: OR needs two groups (Day-only dicts + Weekday-only dicts);
-  // a full day set on either side collapses OR to "every day".
+  // Day groups: with either star flag set (field starts with `*`, including
+  // `*/n`), Vixie ANDs the two day bitmaps — one group; a full bitmap is a
+  // wildcard, a stepped `*/n` bitmap still restricts. With neither star, the
+  // fields OR — two groups (Day-only dicts + Weekday-only dicts) — unless a
+  // full set on either side collapses OR to "every day".
   let dayGroups;
-  if (!p.domStar && !p.dowStar && !p.domsFull && !p.dowsFull) {
-    dayGroups = [{ day: p.doms, weekday: null }, { day: null, weekday: p.dows }];
-  } else if (!p.domStar && !p.dowStar) {
+  if (p.domStar || p.dowStar) {
+    dayGroups = [{ day: p.domsFull ? null : p.doms, weekday: p.dowsFull ? null : p.dows }];
+  } else if (p.domsFull || p.dowsFull) {
     dayGroups = [{ day: null, weekday: null }];
-  } else if (p.domStar) {
-    dayGroups = [{ day: null, weekday: p.dowsFull ? null : p.dows }];
   } else {
-    dayGroups = [{ day: p.domsFull ? null : p.doms, weekday: null }];
+    dayGroups = [{ day: p.doms, weekday: null }, { day: null, weekday: p.dows }];
   }
 
   const groupCount = (g) => monthVals.length
@@ -166,11 +170,11 @@ export function cronCalendarDicts(p) {
 // Does this local calendar day match the expression's month/day fields?
 function dayMatches(p, d) {
   if (!p.months.includes(d.getMonth() + 1)) return false;
-  if (p.domStar && p.dowStar) return true;
   const domOk = p.doms.includes(d.getDate());
   const dowOk = p.dows.includes(d.getDay());
-  if (p.domStar) return dowOk;
-  if (p.dowStar) return domOk;
+  // Vixie: either star flag -> AND of both bitmaps (a plain `*` bitmap is
+  // full; `*/n` still restricts). Neither star -> OR.
+  if (p.domStar || p.dowStar) return domOk && dowOk;
   return domOk || dowOk;
 }
 

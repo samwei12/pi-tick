@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Fork: `cron` schedule kind — standard 5-field cron expressions (`--cron "0 8-22 * * 1-5"`, `--kind cron` or implied by `--cron`; `tick_create` gains `scheduleValue.expr`). Supports `*`, values, lists, ranges and `*/n` / `a-b/n` steps; weekday 0/7 = Sunday; Vixie day-of-month/day-of-week OR semantics. launchd renders an exact `StartCalendarInterval` expansion (capped at 1024 entries, rejected at add time beyond that); the cron backend passes the expression through unchanged. `list`/`show`/next-fire and `doctor`'s previous-fire support the new kind; existing interval/daily/weekly/once jobs are unaffected.
+- Fork: `cron` schedule kind — standard 5-field cron expressions (`--cron "0 8-22 * * 1-5"`, `--kind cron` or implied by `--cron`; `tick_create` gains `scheduleValue.expr`). Supports `*`, values, lists, ranges and `*/n` / `a-b/n` steps; weekday 0/7 = Sunday; Vixie day-of-month/day-of-week semantics (OR when both restricted, AND when either field starts with `*` — a `*/n` step keeps its bitmap, so `0 9 */2 * 5` fires on odd-numbered Fridays only). launchd renders an exact `StartCalendarInterval` expansion (capped at 1024 entries, rejected at add time beyond that); the cron backend passes the expression through unchanged. `list`/`show`/next-fire and `doctor`'s previous-fire support the new kind; existing interval/daily/weekly/once jobs are unaffected.
 - Fork: `codex` and `opencode` adapters with unattended prompt context and readable transcripts. Codex model ids support an `#effort` suffix and the fork's gateway prefix convention.
 
 ## [0.3.0] - 2026-11-25

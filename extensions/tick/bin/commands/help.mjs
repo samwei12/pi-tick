@@ -41,8 +41,9 @@ cron also needs one of those for plain intervals; launchd accepts any >= 5s.
 --kind cron takes a standard 5-field expression (minute hour day-of-month
 month day-of-week). Each field: *, a value, a list (a,b), a range (a-b),
 or a step (*/n, a-b/n); numeric only. Weekday 0 or 7 = Sunday. When both
-day-of-month and day-of-week are restricted, either matches (OR), as in
-standard cron. --cron alone implies --kind cron. Examples:
+day-of-month and day-of-week are restricted, either matches (OR); when one
+starts with * (incl. */n), the two are ANDed, as in standard cron.
+--cron alone implies --kind cron. Examples:
   --cron "0 8-22 * * 1-5"    weekdays, hourly 08:00-22:00
   --cron "0 */3 * * *"       every 3 hours
   --cron "30 9 * * 1-5"      weekdays at 09:30

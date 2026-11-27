@@ -1,6 +1,6 @@
 // test/cron-schedule.test.ts — the `cron` schedule kind: 5-field expression
 // parsing/validation, launchd StartCalendarInterval expansion (including the
-// Vixie DOM/DOW OR semantics and the entry cap), cron-backend passthrough,
+// Vixie DOM/DOW OR/AND semantics and the entry cap), cron-backend passthrough,
 // next/previous-fire math, and the CLI path. Existing interval/daily/weekly/
 // once behavior is covered by the rest of the suite (regression).
 
@@ -178,15 +178,28 @@ test("cronCalendarDicts: DOM/DOW OR semantics (both restricted) split into two d
   ]);
   // A full day-of-month set collapses the OR to every day.
   assert.deepEqual(cronCalendarDicts(parseCronExpr("0 9 1-31 * 5")).dicts, [{ Hour: 9, Minute: 0 }]);
-  // `*/2` starts with '*', so Vixie treats it as star: the restricted DOW
-  // applies ALONE and the DOM values are ignored (the classic cron gotcha —
-  // this fires every Friday, not "odd days AND Friday").
-  assert.deepEqual(cronCalendarDicts(parseCronExpr("0 9 */2 * 5")).dicts, [{ Weekday: 5, Hour: 9, Minute: 0 }]);
   // A non-star step range (1-31/2) IS restricted: OR with Friday.
   const orStep = cronCalendarDicts(parseCronExpr("0 9 1-31/2 * 5")).dicts!;
   assert.equal(orStep.length, 17);
   assert.deepEqual(orStep[0], { Day: 1, Hour: 9, Minute: 0 });
   assert.deepEqual(orStep[16], { Weekday: 5, Hour: 9, Minute: 0 });
+});
+
+test("cronCalendarDicts: star with step (*/n) ANDs the day bitmaps (Vixie)", () => {
+  // `*/2` starts with '*', so DOM_STAR is set and Vixie ANDs both bitmaps
+  // (cronie cron.c): odd days AND Friday — 16 dicts, each with Day+Weekday
+  // (launchd ANDs keys within one dict). NOT "every Friday".
+  const oddFridays = cronCalendarDicts(parseCronExpr("0 9 */2 * 5")).dicts!;
+  assert.equal(oddFridays.length, 16);
+  assert.deepEqual(oddFridays, [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31]
+    .map((d) => ({ Day: d, Weekday: 5, Hour: 9, Minute: 0 })));
+  // Symmetric case: DOW star with step ANDs with the restricted DOM.
+  // `*/2` on dow = {0,2,4,6} (Sun/Tue/Thu/Sat); the 13th AND those weekdays.
+  const dowStep = cronCalendarDicts(parseCronExpr("0 9 13 * */2")).dicts!;
+  assert.deepEqual(dowStep, [0, 2, 4, 6].map((w) => ({ Day: 13, Weekday: w, Hour: 9, Minute: 0 })));
+  // A plain `*` bitmap is full, so AND degenerates to the other field alone.
+  assert.deepEqual(cronCalendarDicts(parseCronExpr("0 9 */1 * 5")).dicts, [{ Weekday: 5, Hour: 9, Minute: 0 }]);
+  assert.deepEqual(cronCalendarDicts(parseCronExpr("0 9 13 * *")).dicts, [{ Day: 13, Hour: 9, Minute: 0 }]);
 });
 
 test("cronCalendarDicts: entry cap protects launchd from cartesian explosion", () => {
@@ -228,8 +241,8 @@ test("buildCronLine passes the validated expression through unchanged", () => {
   const out = buildCronLine(cronJob("0 8-22 * * 1-5"), POPTS);
   assert.ok(!out.error, out.error);
   assert.match(out.line!, /^0 8-22 \* \* 1-5 '\/n' '\/c' run 'cj'/);
-  // `*/n` must NOT be expanded to a list: that would flip the star-flag
-  // OR semantics of the day fields in standard cron.
+  // `*/n` must NOT be expanded to a list: dropping the star flag would flip
+  // Vixie cron's DOM/DOW day matching from AND to OR on the cron backend.
   const star = buildCronLine(cronJob("0 9 */2 * 5"), POPTS);
   assert.match(star.line!, /^0 9 \*\/2 \* 5 /);
   // Weekday 7 is valid cron (Sunday) and passes through.
@@ -280,6 +293,26 @@ test("nextFireAt: steps, lists, OR days, and Feb 29 (UTC)", () => {
     assert.equal(nextFireAt(cronSched("0 9 13 * 5"), new Date("2026-12-10T00:00:00Z")), "2026-12-11T09:00:00.000Z");
     // Feb 29: next occurrence from 2026 is 2028.
     assert.equal(nextFireAt(cronSched("0 0 29 2 *"), new Date("2026-11-26T10:00:00Z")), "2028-02-29T00:00:00.000Z");
+  });
+});
+
+test("next/previousFireAt: */n day star ANDs the bitmaps like Vixie cron (UTC)", () => {
+  withTz("UTC", () => {
+    const s = cronSched("0 9 */2 * 5");
+    // Fridays in Nov 2026: 6, 13, 20, 27. Odd-numbered: 13, 27.
+    // From Sat 2026-11-14 the next odd Friday is the 27th (20 is even).
+    assert.equal(nextFireAt(s, new Date("2026-11-14T00:00:00Z")), "2026-11-27T09:00:00.000Z");
+    // From Fri 2026-11-13 after the fire: skip even Friday 20 -> 27th.
+    assert.equal(nextFireAt(s, new Date("2026-11-13T09:00:00Z")), "2026-11-27T09:00:00.000Z");
+    // Previous fire from Mon 2026-11-30: Fri 27 (odd); from Sat 2026-11-21:
+    // Fri 13 (20 is even).
+    assert.equal(previousFireAt(s, new Date("2026-11-30T07:00:00Z")).at, "2026-11-27T09:00:00.000Z");
+    assert.equal(previousFireAt(s, new Date("2026-11-21T00:00:00Z")).at, "2026-11-13T09:00:00.000Z");
+    // Symmetric DOW step: the 13th AND Sun/Tue/Thu/Sat {0,2,4,6}.
+    // 2026-12-13 is a Sunday -> matches; 2026-11-13 is a Friday -> skipped.
+    assert.equal(nextFireAt(cronSched("0 9 13 * */2"), new Date("2026-11-14T00:00:00Z")), "2026-12-13T09:00:00.000Z");
+    // Plain `*` (full bitmap) still degenerates to the other field alone.
+    assert.equal(nextFireAt(cronSched("0 9 */1 * 5"), new Date("2026-11-14T00:00:00Z")), "2026-11-20T09:00:00.000Z");
   });
 });
 

@@ -99,8 +99,8 @@ export function buildCronLine(job, opts) {
   } else if (s.kind === "cron") {
     // Pass the validated expression through unchanged (whitespace-normalized):
     // cron renders it natively, and rewriting `*/n` as an explicit list would
-    // flip Vixie cron's DOM/DOW star-flag OR semantics. Weekday 7 (Sunday) is
-    // accepted by cron as-is.
+    // drop the field's star flag and flip Vixie cron's DOM/DOW AND semantics
+    // to OR. Weekday 7 (Sunday) is accepted by cron as-is.
     try { schedule = parseCronExpr(s.value?.expr).expr; } catch (err) { return { error: err.message }; }
   } else {
     return { error: `unknown schedule kind: ${s.kind}` };
