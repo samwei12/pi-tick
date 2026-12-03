@@ -11,6 +11,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fork: `cron` schedule kind — standard 5-field cron expressions (`--cron "0 8-22 * * 1-5"`, `--kind cron` or implied by `--cron`; `tick_create` gains `scheduleValue.expr`). Supports `*`, values, lists, ranges and `*/n` / `a-b/n` steps; weekday 0/7 = Sunday; Vixie day-of-month/day-of-week semantics (OR when both restricted, AND when either field starts with `*` — a `*/n` step keeps its bitmap, so `0 9 */2 * 5` fires on odd-numbered Fridays only). launchd renders an exact `StartCalendarInterval` expansion (capped at 1024 entries, rejected at add time beyond that); the cron backend passes the expression through unchanged. `list`/`show`/next-fire and `doctor`'s previous-fire support the new kind; existing interval/daily/weekly/once jobs are unaffected.
 - Fork: `codex` and `opencode` adapters with unattended prompt context and readable transcripts. Codex model ids support an `#effort` suffix and the fork's gateway prefix convention.
 
+## [0.4.0] - 2026-12-02
+
+### Added
+- `pi-tick add --retries N [--retry-delay <dur>]` (`N` 0–5, delay 1s–1h, default 30s, doubled per retry up to 1h; daily, weekly and once jobs): re-runs a failed attempt inside the same run, but only when it cannot have changed anything — the agent never spawned, or a pi run failed with a fully parsed event stream showing no tool call. Timeouts, kills, signals, guard/setup failures and command jobs that started are never retried. The `--when` guard, `--isolate` worktree and `--setup` run once per chain; `--timeout-ms` is one budget for all attempts and waits. Each attempt gets its own transcript and run record (`chainId`, `attempt`, `finalAttempt`); only the final one updates `lastRun` and fires `--on-complete`. `list` shows `retrying 2/4 at HH:MM` while waiting, `kill` cancels the wait, `log`/`show` label attempts. CLI-only (#62).
+
+### Changed
+- A `jobs.json` whose `version` is newer than this pi-tick supports is now refused (exit 1, "update pi-tick") instead of being loaded and possibly rewritten with fields dropped; missing, equal or lower versions load as before.
+- The CLI install is now atomic and versioned: `session_start`, `npm run sync` and `npm run install:cli` share one installer that writes the code to `~/.pi/agent/tick/cli/<version>-<hash>/` and switches a `cli/current` symlink in one step. `~/.pi/agent/tick/pi-tick.mjs` becomes a small stable shim (same path, so plists, crontab entries and your `pi-tick` symlink keep working), so a scheduled run can no longer load modules from two versions (#32).
+- The installer refuses to downgrade: a checkout whose `package.json` version is older than the installed one is skipped. Same version with different content (a dev checkout) still installs; identical content is a no-op.
+- Old versions are pruned (the current and the previous one are kept), and the old flat layout is removed on first install, but only the files pi-tick itself used to install there (a fixed list); your own files (e.g. an `--on-complete` script `.mjs`), `jobs.json`, `runs.jsonl`, `logs/`, `runs/` and the rest of your data are untouched.
+- A session start that skips the install because the installed CLI is newer now says so.
+
+### Fixed
+- launchd: a failed `bootstrap` is retried up to 3 times (300 ms apart) before the previous plist is restored, covering `bootout` completing asynchronously (error 5) (#32).
+
 ## [0.3.0] - 2026-11-25
 
 ### Added

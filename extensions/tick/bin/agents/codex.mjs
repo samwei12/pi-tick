@@ -40,6 +40,8 @@ export function createLifecycle() {
     getFinalText: tracker.finalText,
     getLastUsage: tracker.usage,
     getFinalError: tracker.error,
+    // Non-pi adapters are only retried when they never spawned (retry.mjs: attemptRetryable).
+    getRetryFacts: () => ({ toolEvidence: false, parseComplete: true }),
   };
 }
 

@@ -170,3 +170,44 @@ ${events.map(e => `console.log(${JSON.stringify(JSON.stringify(e))});`).join("\n
     assert.match(observed.args.at(-1), /\/not-a-slash-cmd$/);
   }
 });
+
+test("OpenCode and Codex implement getRetryFacts and only retry on spawn_error", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "tick-agents-retry-"));
+  process.env.PI_TICK_DATA_DIR = dir;
+  const quiet = { write() {} };
+  for (const agent of ["opencode", "codex"]) {
+    const lifecycle = agentAdapter(agent).lifecycle({ isSlashCommand: false, child: {} });
+    assert.deepEqual(lifecycle.getRetryFacts(), { toolEvidence: false, parseComplete: true });
+
+    const exe = join(dir, agent);
+    const failure = agent === "opencode"
+      ? { type: "error", error: { type: "quota", message: "exhausted" } }
+      : { type: "turn.failed", error: { message: "quota exhausted" } };
+    writeFileSync(exe, `#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(failure))});\n`, { mode: 0o755 });
+    const job = await createTick({
+      jobId: `${agent}-retry`,
+      prompt: "run once",
+      cwd: dir,
+      agent,
+      retries: 2,
+      retryDelay: "1s",
+      scheduleKind: "daily",
+      scheduleOpts: { time: "09:00" },
+    }, { stdout: quiet });
+    const options = {
+      agentPath: exe, piPath: exe, transcriptsDir: join(dir, "runs"), logsDir: join(dir, "logs"),
+      stderr: quiet, sleep: async () => {},
+    };
+    mkdirSync(options.logsDir, { recursive: true });
+    const res = await runJob(job, "manual", options);
+    assert.equal(res.exitCode, 1);
+    assert.equal(res.reason, "model_error");
+    assert.equal(res.attempt, 1);
+    const saved = readFileSync(join(dir, "runs.jsonl"), "utf8").trim().split("\n")
+      .map((l) => JSON.parse(l)).filter((r) => r.jobId === `${agent}-retry`);
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].agent, agent);
+    assert.equal(saved[0].attempt, 1);
+    assert.equal(saved[0].finalAttempt, true);
+  }
+});

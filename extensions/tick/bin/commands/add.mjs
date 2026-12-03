@@ -15,7 +15,7 @@ import { ensureDataDirs, loadCatalog, saveCatalog, findJob, findJobIgnoreCase, w
 import { parseFlags, flagString, flagOptionalString, flagOptionalU32 } from "../argv.mjs";
 import { fail } from "../errors.mjs";
 import { PiTickError } from "../catalog.mjs";
-import { validateId, validatePrompt, validateCwd, validateExecutable, validateWhen, parseWhenTimeout, validateIsolation } from "../validate.mjs";
+import { validateId, validatePrompt, validateCwd, validateExecutable, validateWhen, parseWhenTimeout, validateIsolation, validateRetry } from "../validate.mjs";
 import { buildSchedule, KIND_INTERVAL, KIND_DAILY, KIND_WEEKLY, KIND_ONCE, KIND_CRON } from "../schedule.mjs";
 import { cmdEnableInternal } from "./enable.mjs";
 
@@ -105,6 +105,8 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
   const killGraceMs = flagOptionalU32(rt, "kill-grace-ms", { allowZero: false });
 
   const schedule = buildSchedule(kind, params.scheduleOpts ?? {});
+  // After buildSchedule, so an unknown kind is reported as such.
+  const retry = validateRetry({ retries: params.retries, retryDelay: params.retryDelay, kind: schedule.kind });
 
   // Cheap pre-check outside the lock so we don't acquire+release on a
   // fast-fail duplicate. We re-check under the lock below.
@@ -127,6 +129,7 @@ export async function createTick(params, { stdout = process.stdout, stderr = pro
     ...(when !== null ? { when } : {}),
     ...(whenTimeout !== null ? { whenTimeout } : {}),
     ...isolation,
+    ...retry,
     piPath: null,
     nodePath: null,
     createdAt: now,
@@ -214,6 +217,9 @@ export async function cmdAdd(argv, { stdout = process.stdout, stderr = process.s
   const setup = flagOptionalString(flags, "setup");
   // Bare `--setup-timeout` is `true`; validateIsolation rejects it.
   const setupTimeout = flags["setup-timeout"];
+  // Raw values (a bare flag is `true`); createTick's validateRetry rejects those.
+  const retries = flags.retries;
+  const retryDelay = flags["retry-delay"];
   // A bare value flag becomes `true`, which downstream validators would
   // coerce (Number(true) === 1) or stringify; reject it up front.
   for (const name of ["minutes", "seconds", "offset-minutes", "offset-seconds", "time", "days", "at", "cron"]) {
@@ -229,8 +235,8 @@ export async function cmdAdd(argv, { stdout = process.stdout, stderr = process.s
     enabled,
     model,
     // CLI-only: the tick_create tool never passes command, onComplete,
-    // when or isolation (see agents/command.mjs, callback.mjs, guard.mjs
-    // and worktree.mjs).
+    // when, isolation or retries (see agents/command.mjs, callback.mjs,
+    // guard.mjs, worktree.mjs and retry.mjs).
     agent,
     onComplete,
     when,
@@ -240,6 +246,8 @@ export async function cmdAdd(argv, { stdout = process.stdout, stderr = process.s
     worktreeDir,
     setup,
     setupTimeout,
+    retries,
+    retryDelay,
     // Raw flag values (string, `true` for a bare flag, or undefined) —
     // createTick is the single place that runs them through
     // flagOptionalU32's validation, for both this CLI path and the tool.

@@ -13,6 +13,8 @@ export function createLifecycle() {
     writePrompt() {}, clear() {},
     handleLine(line) { try { tracker.observe(JSON.parse(line)); } catch {} },
     getFinalText: tracker.finalText, getLastUsage: tracker.usage, getFinalError: tracker.error,
+    // Non-pi adapters are only retried when they never spawned (retry.mjs: attemptRetryable).
+    getRetryFacts: () => ({ toolEvidence: false, parseComplete: true }),
   };
 }
 

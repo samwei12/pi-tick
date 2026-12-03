@@ -1,10 +1,10 @@
 # Personal pi-tick fork
 
-Based on upstream pi-tick 0.3.0 (plus CI workflow from upstream `main`).
+Based on upstream pi-tick 0.4.0.
 The fork adds OpenCode and Codex adapters (including `{{when.stdout}}` support
 for `--when` guards), transcript rendering, unattended prompt context, and a
 native `cron` schedule kind (5-field expressions on both backends; see
-[Cron expressions](#cron-expressions)). Scheduling, timeouts, run history,
+[Cron expressions](#cron-expressions)). Scheduling, retries, timeouts, run history,
 guards, worktree isolation and retention follow upstream.
 Model routing and fallback belong to
 an external provider such as magpie; pi-tick runs each task once.
@@ -165,7 +165,7 @@ pi-tick delete nightly-recap
 | `pi-tick enable <id>` | Register / re-register the launchd plist. Idempotent; skips re-registering a job that is currently running. |
 | `pi-tick disable <id>` | Unload the plist and rename it to `.plist.disabled`. |
 | `pi-tick run <id> [--manual [--no-when]]` | Fire a job. With `--manual` it runs even if the job is disabled (and runs its `--when` guard; `--no-when` bypasses it); without it (scheduler path) disabled jobs are skipped with exit 0. Only one run per job at a time: a start while the job is already running is refused (exit 5 with `--manual`, exit 0 from the scheduler). SIGTERM/SIGINT to the runner kills pi's process tree and records the run as `terminated` (exit 143). |
-| `pi-tick kill <id> [--grace-ms N]` | Terminate a running job's process group: SIGTERM, then SIGKILL after the grace period (default 5s). The run is recorded as `killed` (exit 143). |
+| `pi-tick kill <id> [--grace-ms N]` | Terminate a running job's process group: SIGTERM, then SIGKILL after the grace period (default 5s). The run is recorded as `killed` (exit 143). A job waiting to retry (`--retries`) is cancelled instead: its next attempt never starts. |
 | `pi-tick log [id] [--limit N] [--failed] [--since <dur>] [--all]` | Tail the run log. `--failed` keeps only non-zero exits; `--since` keeps runs in the last `<dur>` (`30s`/`5m`/`2h`/`1d`). `skipped` runs (a `--when` guard found nothing to do) are hidden, with a count; `--all` shows them. |
 | `pi-tick transcripts <id> [--limit N]` | List transcript files for a job, newest first. |
 | `pi-tick show <id> [--run N\|--run-id <id>] [--tail M] [--raw] [--no-meta]` | Chat-style view of a transcript (default: latest). `--run N` picks the Nth most recent; `--run-id` picks a run shown by `pi-tick log`. `--tail M` keeps the last M assistant turns. `--raw` emits JSONL events, one per line (`event:` prefix for `jq` pipelines). `--no-meta` skips the run header. |
@@ -196,13 +196,15 @@ Flags for `add`:
 - `--worktree-dir <abs path>` — optional, with `--isolate`: root for this job's worktrees.
 - `--setup "<shell cmd>"` — optional, with `--isolate`: prepares each fresh worktree (`npm ci`, copy `.env`).
 - `--setup-timeout SECONDS` — optional, with `--setup`; default 300.
+- `--retries N` — optional, `0`–`5` (default `0`, off): re-run a failed attempt that cannot have changed anything; `daily`, `weekly` and `once` jobs only. See [Retries](#retries---retries). CLI-only.
+- `--retry-delay <dur>` — optional, with `--retries`: wait before the first retry, `1s`–`1h` (`30s`, `5m`, `1h`); default `30s`, doubled per retry up to 1h.
 - `--enabled` — also register the schedule (launchd plist / crontab entry) in the same call
 
 Runtime limits (all optional, in ms/bytes; `0` disables where allowed):
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--timeout-ms N` | 30 min | Wall-clock cap; the run is recorded as `timeout` (exit 124). |
+| `--timeout-ms N` | 30 min | Wall-clock cap; the run is recorded as `timeout` (exit 124). With `--retries` it is one budget for all attempts and the waits between them. |
 | `--idle-timeout-ms N` | off | Cap on time with no stdout/stderr output (`idle_timeout`). |
 | `--max-output-bytes N` | off | Transcript size cap; the child is killed when exceeded. |
 | `--kill-grace-ms N` | 5000 | Delay between SIGTERM and SIGKILL (must be ≥ 1). |
@@ -412,6 +414,60 @@ Like `--agent command`, `--on-complete` and `--when`, isolation is CLI-only:
 `tick_create` has no field for it. Command jobs honour it too (they run in the
 worktree).
 
+### Retries (`--retries`)
+
+`pi-tick add <id> --retries N [--retry-delay <dur>] ...` re-runs a failed
+attempt up to `N` more times (`0`–`5`), waiting `--retry-delay` (`1s`–`1h`,
+default `30s`) before the first retry and twice as long before each next one,
+capped at 1h. It is for transient failures such as a rate-limited or
+overloaded model:
+
+```sh
+pi-tick add nightly-recap --prompt "Summarize today's commits" --cwd ~/code/app \
+  --kind daily --time 02:00 --retries 3 --retry-delay 1m   # waits 1m, 2m, 4m
+```
+
+**Only attempts that cannot have changed anything are retried:**
+
+- the agent never started (spawn failure), for pi and `--agent command` jobs;
+- a pi run that failed (non-zero exit or a model error) whose event stream
+  was read completely and shows no tool call or tool result at any point —
+  including turns that pi itself retried. A stdout line that could not be
+  parsed, or output still arriving when the run was cut off, counts as
+  "maybe a tool ran".
+
+Never retried: successes, `timeout`, `idle_timeout`, `output_cap`, `killed`,
+`terminated`, signals, transcript write failures, `taskflow_failed`, slash
+command jobs (`/name`: their handler can act without tools), an
+`--agent command` job that started, and `guard_failed` / `worktree_failed` /
+`setup_failed`.
+
+All attempts are one run of the job, inside the same runner process: one
+scheduler fire (a `once` job is consumed once), one slot (a fire that comes
+during the wait is refused as "already running"), the `--when` guard and the
+`--isolate` worktree and `--setup` are done once and shared, and
+`pi-tick run --manual` exits with the last attempt's code. Each attempt has
+its own transcript and its own `runs.jsonl` record with its own `runId`
+(see the fields below); `pi-tick log` labels them `1 (retried)` …
+`3 (final)`. Only the last attempt updates `lastRun` and fires
+`--on-complete`.
+
+`--timeout-ms` is **one budget for the whole chain**, counted from the first
+attempt's start and including the waits: a retry whose wait would end past
+it is not started, and a later attempt gets only what is left.
+
+While waiting, `pi-tick list` shows the job as `retrying 2/4 at 14:05` (the
+attempt it will start, of how many at most, local time). `pi-tick kill <id>`
+cancels the wait: the attempt that never started is recorded as `killed`
+(SIGTERM to the runner: `terminated`) and is the chain's final record. If the
+runner dies while waiting (reboot, SIGKILL), the job is recorded once as
+`orphaned` and nothing is retried later; a machine that sleeps through the
+wait retries when it wakes (unless that is past the `--timeout-ms` budget, recorded as `timeout`). Interval jobs cannot use retries: their next fire
+is the retry.
+
+Like `--on-complete`, retries are CLI-only: `tick_create` has no field for
+them. `pi-tick show <id>` prints a job's retry setting.
+
 ### Silent-stop detection (`doctor`)
 
 `enable` bakes absolute paths into the scheduler entry, so a node upgrade via
@@ -484,12 +540,18 @@ terminal    ──┘                            │
 catalog, the run log, the plist template, and the launchctl calls. The
 extension's slash commands and LLM tools shell out to the same CLI.
 
-**The `pi-tick.mjs` "stable" path.** The extension's `session_start` handler
-copies `bin/pi-tick.mjs` to `~/.pi/agent/tick/pi-tick.mjs`. This path is
-stable across reinstalls of the extension, so the launchd plist's
-`ProgramArguments` remains valid forever. When you update the extension,
-the next session re-syncs the script; existing plists pick it up
-automatically.
+**The `pi-tick.mjs` "stable" path.** `~/.pi/agent/tick/pi-tick.mjs` is a tiny
+shim that never changes location, so launchd plists, crontab lines and your
+`~/.local/bin/pi-tick` symlink stay valid forever. The extension's
+`session_start` handler installs the bundled `bin/` tree into a versioned
+directory, `~/.pi/agent/tick/cli/<version>-<hash>/`, and atomically repoints
+the `cli/current` symlink at it; the shim resolves `current` once per process,
+so a scheduled run never mixes files from two versions. An install whose
+package version is older than the installed one is skipped (no downgrades from
+an old checkout); the newest previous version dir is kept for a run still
+loading from it and older ones are deleted. Existing plists pick up a new
+version automatically. `session_start`, `npm run sync` and `npm run install:cli`
+all use the same installer (`extensions/tick/install-bundle.mjs`).
 
 ## Platform notes
 
@@ -665,7 +727,10 @@ still create-and-enable in one call by passing `enabled: true` to
 ├── jobs.json                             # the catalog (mode 0600)
 ├── runs.jsonl                            # append-only audit log (mode 0600; rotates to runs.jsonl.1 above 10 MB)
 ├── config.json                           # tick-scoped config (default-model, worktree-dir)
-├── pi-tick.mjs                           # stable copy of the CLI (mode 0755)
+├── pi-tick.mjs                           # stable shim; plists/crontab/symlinks point here (mode 0755)
+├── cli/                                  # installed CLI code (replaced on upgrade; not user data)
+│   ├── current -> 0.3.0-1a2b3c4d5e6f     # atomically swapped symlink
+│   └── 0.3.0-1a2b3c4d5e6f/               # <version>-<content hash>; mirrors extensions/tick/bin/
 ├── runs/                                 # per-job transcripts (mode 0700)
 │   └── nightly-recap/                    # one dir per job
 │       └── 2026-06-15T02-00-04-123Z_7c8a1234.jsonl
@@ -769,6 +834,12 @@ One JSON object per line, append-only:
   transcript, and no agent ran. `error` holds the message (≤ 200 chars) when
   `exitCode` is non-zero.
 - `agent` — the adapter that ran the job (`pi`, `command`, `opencode` or `codex`). Upstream Pi runs may omit it.
+- Jobs with `--retries` add `chainId` (the first attempt's `runId`, shared by
+  all attempts of one run), `attempt` (1-based) and `finalAttempt` (`false`
+  for a failure that was retried). Records without them are a single, final
+  attempt. A retry wait cancelled by `kill` writes a final record with no
+  transcript for the attempt that never started. `job.lastRun` gets
+  `attempt` when the final attempt was not the first.
 - Worktree-isolated jobs (`--isolate worktree`) add, to every run that got as
   far as creating (or trying to create) a worktree, failed runs included:
 

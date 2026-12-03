@@ -7,7 +7,7 @@ import { withTempDir, setupEnv, withEnv, teardownEnv } from "./_helpers.ts";
 import { join, dirname } from "node:path";
 import { existsSync, readFileSync, statSync, mkdirSync, writeFileSync, readdirSync } from "node:fs";
 import { pathToFileURL, fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   dataDir as sharedDataDir,
   stableCliPath as sharedStableCliPath,
@@ -181,6 +181,39 @@ test("extension: session_start syncs the bundled CLI to the stable path", async 
         const logs = join(dataDir, "logs");
         assert.ok(existsSync(logs));
         assert.equal(statSync(logs).mode & 0o777, 0o700);
+      } finally {
+        process.env.HOME = realHome;
+        delete process.env.PI_TICK_DATA_DIR;
+      }
+    } finally {
+      teardownEnv(env);
+    }
+  });
+});
+
+test("extension: session_start notifies when the install is skipped as a downgrade", async () => {
+  await withTempDir(async (dataHome) => {
+    const dataDir = join(dataHome, ".pi", "agent", "tick");
+    const env = setupEnv({ dataDir, plistDir: join(dataHome, "agents") });
+    try {
+      // An installed CLI newer than anything this checkout bundles.
+      const { installBundle } = await import("../extensions/tick/install-bundle.mjs");
+      const seeded = await installBundle({ dataDir, version: "999.0.0" });
+      assert.ok(seeded.ok && seeded.action === "installed", JSON.stringify(seeded));
+
+      const ext = await loadExtension();
+      const fake = makeFakePi();
+      const realHome = process.env.HOME;
+      process.env.HOME = dataHome;
+      process.env.PI_TICK_DATA_DIR = dataDir;
+      try {
+        ext.default(fake as any);
+        const { ctx, notifies } = makeCtx();
+        await fake.handlers.get("session_start")!({ reason: "startup" }, ctx);
+        const n = notifies.find((x) => /not downgrading/.test(x.msg));
+        assert.ok(n, `expected a skipped-install notice, got ${JSON.stringify(notifies)}`);
+        assert.match(n!.msg, /^pi-tick: installed pi-tick 999\.0\.0 is newer/);
+        assert.equal(n!.level, "warning");
       } finally {
         process.env.HOME = realHome;
         delete process.env.PI_TICK_DATA_DIR;
@@ -632,8 +665,8 @@ test("paths: extension reads the same dataDir the CLI helper computes", async ()
         // in-process core and the synced CLI would diverge.
         assert.equal(sharedDataDir(), dataDir);
         assert.equal(sharedStableCliPath(), join(dataDir, "pi-tick.mjs"));
-        assert.equal(installedPath("backends/index.mjs"), join(dataDir, "backends", "index.mjs"));
-        assert.equal(installedPath("paths.mjs"), join(dataDir, "paths.mjs"));
+        assert.equal(installedPath("backends/index.mjs"), join(dataDir, "cli", "current", "backends", "index.mjs"));
+        assert.equal(installedPath("paths.mjs"), join(dataDir, "cli", "current", "paths.mjs"));
 
         // Seed a job directly, then prove the in-process /tick list sees it —
         // i.e. the extension reads the very dataDir the helper resolves.
@@ -673,7 +706,7 @@ test("sync: session_start installs tick-core.mjs next to the CLI (byte-equal)", 
 
         // The thin wrapper imports ./tick-core.mjs, so the sync MUST install it
         // alongside pi-tick.mjs or launchd/cron runs break at import time.
-        const installedCore = join(dataDir, "tick-core.mjs");
+        const installedCore = installedPath("tick-core.mjs");
         assert.ok(existsSync(installedCore), `tick-core.mjs synced to ${installedCore}`);
         const bundledSrc = new URL("../extensions/tick/bin/tick-core.mjs", import.meta.url).pathname;
         assert.ok(readFileSync(bundledSrc).equals(readFileSync(installedCore)), "synced core is byte-equal to bundled source");
@@ -705,7 +738,7 @@ test("sync: session_start installs transcript-view.mjs next to the CLI (byte-equ
         const handler = fake.handlers.get("session_start")!;
         await handler({ reason: "startup" }, makeCtx().ctx);
 
-        const installed = join(dataDir, "transcript-view.mjs");
+        const installed = join(dataDir, "cli", "current", "transcript-view.mjs");
         assert.ok(existsSync(installed), `transcript-view.mjs synced to ${installed}`);
         const bundledSrc = new URL("../extensions/tick/bin/transcript-view.mjs", import.meta.url).pathname;
         assert.ok(readFileSync(bundledSrc).equals(readFileSync(installed)), "synced transcript-view is byte-equal to bundled source");
@@ -738,7 +771,7 @@ test("sync: session_start installs run-registry.mjs next to the CLI (byte-equal)
         const handler = fake.handlers.get("session_start")!;
         await handler({ reason: "startup" }, makeCtx().ctx);
 
-        const installed = join(dataDir, "run-registry.mjs");
+        const installed = join(dataDir, "cli", "current", "run-registry.mjs");
         assert.ok(existsSync(installed), `run-registry.mjs synced to ${installed}`);
         const bundledSrc = new URL("../extensions/tick/bin/run-registry.mjs", import.meta.url).pathname;
         assert.ok(readFileSync(bundledSrc).equals(readFileSync(installed)), "synced run-registry is byte-equal to bundled source");
@@ -923,14 +956,17 @@ test("sync: N concurrent syncBundledCli calls across separate processes leave a 
       );
       const stablePath = join(dataDir, "pi-tick.mjs");
       assert.ok(existsSync(stablePath), `stable CLI exists at ${stablePath}`);
-      // No leftover temp files from a sync that crashed mid-write.
-      const leftoverTmp = readdirSync(dataDir).filter((f) => f.includes(".tmp"));
+      // No leftover temp files/dirs from a sync that crashed mid-write.
+      const leftoverTmp = [...readdirSync(dataDir), ...readdirSync(join(dataDir, "cli"))].filter((f) => f.includes(".tmp"));
       assert.deepEqual(leftoverTmp, [], `no leftover .tmp files: ${leftoverTmp.join(", ")}`);
-      // Byte-equal to the bundled source — not torn/truncated.
-      const bundledPath = join(dirname(extPath), "bin", "pi-tick.mjs");
-      assert.deepEqual(readFileSync(stablePath), readFileSync(bundledPath));
-      // Actually loadable — a torn write would fail to parse as a module.
-      await import(`${pathToFileURL(stablePath).href}?verify=${Date.now()}`);
+      // One version dir, byte-equal to the bundled source — not torn/truncated.
+      const versions = readdirSync(join(dataDir, "cli")).filter((f) => f !== "current");
+      assert.equal(versions.length, 1, `exactly one version dir: ${versions.join(", ")}`);
+      const bundledSrc = join(dirname(extPath), "bin", "pi-tick.mjs");
+      assert.deepEqual(readFileSync(join(dataDir, "cli", "current", "pi-tick.mjs")), readFileSync(bundledSrc));
+      // The shim actually runs the installed CLI.
+      const run = spawnSync(process.execPath, [stablePath, "--help"], { env: childEnv, encoding: "utf8" });
+      assert.equal(run.status, 0, run.stderr);
     } finally {
       teardownEnv(env);
     }
